@@ -135,13 +135,13 @@ def _build_snapshot(request: Request, period: str = "today") -> SnapshotResult:
 def _usage_after_a_tick(request: Request) -> UsageContext:
     """The usage context every engine-backed endpoint reads, ready to be queried.
 
-    If no tick has run yet (no dashboard connected) run one first: nothing but a snapshot
+    If no tick has finished yet (no dashboard connected) run one first: nothing but a snapshot
     build ingests the JSONL, so an endpoint reached before any build would otherwise answer
     from the history store alone. Then push each new session's grouped project into the
     engine (memoised), which a query must not run without: a session added since the last
     call would group under its raw cwd, or as "(unknown)".
     """
-    if not getattr(request.app.state.parse_cache, "_tick_initialized", False):
+    if not request.app.state.parse_cache.first_tick_done:  # waits for one already running
         _build_snapshot(request)
     usage: UsageContext = request.app.state.usage
     usage.index.project_map()
@@ -194,6 +194,7 @@ def create_app(
         # No flusher, but still surface whatever history is already persisted.
         usage = _open_readonly_usage(store_path) if store_path.exists() else UsageContext.open(None)
     parse_cache.usage = usage
+    usage.rollups.set_thresholds(prefs.thresholds)
 
     # Warm every session rollup once the first snapshot build is done (F7-2); the lifespan stops it.
     warmup_stop = threading.Event()
@@ -221,10 +222,11 @@ def create_app(
         try:
             yield
         finally:
+            # The broadcaster first: its first build is what starts the warm-up.
             warmup_stop.set()
+            await broadcaster.shutdown()
             for thread in warmup_threads:
                 thread.join(timeout=10)
-            await broadcaster.shutdown()
             if config.persist:
                 assert flush_queue is not None
                 assert history_store is not None
@@ -298,7 +300,7 @@ def create_app(
         session = load_session(_usage_after_a_tick(request), session_id)
         if session is None:
             raise HTTPException(status_code=404, detail="Session not found")
-        return JSONResponse(build_session_detail(session))
+        return JSONResponse(build_session_detail(session, request.app.state.prefs.thresholds))
 
     @app.get("/api/session/{session_id}/turn/{turn_idx}")
     async def api_turn_detail(session_id: str, turn_idx: int, request: Request):
@@ -513,6 +515,7 @@ def create_app(
                     if not isinstance(v, (int, float)) or isinstance(v, bool):
                         raise HTTPException(status_code=400, detail=f"Threshold {k!r} must be numeric")
                 prefs.thresholds.update(t)
+            request.app.state.usage.rollups.set_thresholds(prefs.thresholds)
 
         prefs.save(request.app.state.prefs_path)
         return JSONResponse(prefs.to_dict())

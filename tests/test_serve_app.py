@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -990,6 +991,37 @@ async def test_prefs_thresholds_reset_sentinel(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_changed_verdict_limit_applies_at_once_everywhere(tmp_path: Path) -> None:
+    """Session rollups are cached with their verdict, so a new limit must re-judge the cached ones."""
+    from httpx import ASGITransport, AsyncClient
+
+    dst = tmp_path / "projects" / "sess-001.jsonl"
+    dst.parent.mkdir(parents=True)
+    dst.write_bytes((FIXTURES_DIR / "basic.jsonl").read_bytes())
+    with _mock_dirs(tmp_path):
+        app = create_app(ServerConfig(), prefs_path=tmp_path / "prefs.json")
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+
+            async def verdicts() -> tuple[str, str]:
+                page = (await client.get(f"/api/session/{sid}")).json()["verdict"]
+                return page, app.state.usage.rollups.rollup(sid).verdict.value
+
+            await client.get("/api/snapshot")
+            sid = app.state.usage.engine.session_infos()[0].session_id
+            assert await verdicts() == ("OK", "OK")
+            await client.post("/api/prefs", json={"thresholds": {"verdict_runaway_window_usd": 0}})
+            assert await verdicts() == ("RUNAWAY_WINDOW", "RUNAWAY_WINDOW")
+
+        # A restart starts from the saved limit.
+        restarted = create_app(ServerConfig(), prefs_path=tmp_path / "prefs.json")
+        async with AsyncClient(transport=ASGITransport(app=restarted), base_url="http://test") as client:
+            await client.get("/api/snapshot")
+            assert restarted.state.usage.rollups.rollup(sid).verdict.value == "RUNAWAY_WINDOW"
+            # The last date there is has no next day to end at.
+            assert (await client.get("/api/hourly/9999-12-31")).status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_breakdown_summary_returns_scorecard_fields(tmp_path: Path) -> None:
     """GET /api/breakdown/summary returns all scorecard fields."""
     dst = tmp_path / "projects" / "sess-001.jsonl"
@@ -1916,3 +1948,34 @@ async def test_api_breakdown_skills_bad_range_400(tmp_path: Path) -> None:
             resp = await client.get("/api/breakdown/skills?range=bogus")
 
     assert resp.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_a_page_opened_during_the_first_read_gets_the_whole_answer(tmp_path: Path, monkeypatch) -> None:
+    """The dashboard's stream starts the first read; a chart asked for meanwhile must wait for it."""
+    import threading
+
+    from httpx import ASGITransport, AsyncClient
+
+    import tokenol.serve.state as state_mod
+
+    dst = tmp_path / "projects" / "sess-001.jsonl"
+    dst.parent.mkdir(parents=True)
+    dst.write_bytes((FIXTURES_DIR / "basic.jsonl").read_bytes())
+    reading, real = threading.Event(), state_mod.parse_file
+
+    def slow(path):
+        reading.set()
+        time.sleep(0.5)
+        return real(path)
+
+    monkeypatch.setattr(state_mod, "parse_file", slow)
+    with _mock_dirs(tmp_path):
+        app = create_app(ServerConfig(), prefs_path=tmp_path / "prefs.json")
+        stream = threading.Thread(target=state_mod.build_snapshot_full, args=(app.state.parse_cache,))
+        stream.start()
+        assert reading.wait(5)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            summary = (await client.get("/api/breakdown/summary?range=all")).json()
+        stream.join()
+    assert summary["turns"] == 2

@@ -16,7 +16,7 @@ import logging
 import threading
 import time
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -103,6 +103,11 @@ class ParseCache:
     """
 
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    # Held for a whole tick, and for a whole forget. Each dashboard period has its own producer
+    # and any request may start a build, so without it two ticks read the same files at once.
+    tick_lock: threading.Lock = field(default_factory=threading.Lock)
+    # Set when the first tick has finished: until then the engine holds only the stored history.
+    first_tick_done: bool = False
     # The usage engine and its companions. create_app sets it from the store before any
     # HistoryStore opens; build_snapshot_full opens an empty one when it is still None.
     usage: UsageContext | None = None
@@ -182,7 +187,9 @@ def derive_delta_turns(
         for tag in tags:
             fired[tag] += 1
 
-        key_str = k or ev.uuid or str(id(ev))
+        # Where the line is, when nothing in it identifies it. Never id(ev): an address is reused
+        # once the event is freed, and the engine would drop the second turn as a repeat.
+        key_str = k or ev.uuid or f"passthrough:{ev.source_file}:{ev.line_number}"
         turns.append(
             Turn(
                 dedup_key=key_str,
@@ -683,6 +690,53 @@ def _build_recent_activity(queries: UsageQueries, now: datetime, window_minutes:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True, slots=True)
+class _FileDelta:
+    """What one changed file adds: its new turns, and the bookkeeping to record once they are in."""
+
+    path: Path
+    mtime_ns: int
+    turns: list[Turn]
+    sessions: list[Session]
+    passthrough_locs: set[tuple[str, int]]
+    fired: Counter[AssumptionTag]
+
+
+def _add_to_engine(usage: UsageContext, deltas: Sequence[_FileDelta]) -> None:
+    """Put the files' new turns in the engine, their sessions in the index, and drop stale rollups."""
+    turns = [t for d in deltas for t in d.turns]
+    # First-seen metadata wins, as the hot tier's session map did.
+    new_infos: dict[str, SessionInfo] = {}
+    for d in deltas:
+        for s in d.sessions:
+            if s.session_id not in new_infos and usage.index.get(s.session_id) is None:
+                new_infos[s.session_id] = SessionInfo(s.session_id, s.source_file, s.cwd, s.is_sidechain)
+    if turns or new_infos:
+        usage.engine.add_turns(turns, new_infos.values())
+    if new_infos:
+        usage.index.add(new_infos.values())
+    usage.rollups.invalidate(dict.fromkeys(t.session_id for t in turns))
+
+
+def _accepted_by_engine(usage: UsageContext, deltas: list[_FileDelta]) -> list[_FileDelta]:
+    """Add *deltas* in one write; if that fails, each half on its own, down to the file at fault.
+
+    One file then costs a few more writes, not one for every other file. Returns the files
+    taken. One left out is logged and, not being marked read, tried again.
+    """
+    try:
+        _add_to_engine(usage, deltas)
+        return deltas
+    except Exception as exc:
+        if usage.engine.closed:  # the server is stopping, nothing is wrong with the files
+            raise
+        if len(deltas) == 1:
+            log.warning("could not add the turns of %s; it will be tried again (%r)", deltas[0].path, exc)
+            return []
+    half = len(deltas) // 2
+    return _accepted_by_engine(usage, deltas[:half]) + _accepted_by_engine(usage, deltas[half:])
+
+
 def _ingest_tick(
     parse_cache: ParseCache,
     paths: list[Path],
@@ -696,7 +750,9 @@ def _ingest_tick(
     them to the engine and the session index, drop the rollups of the sessions they
     touched, queue them for the store under --persist, and record which JSONL files are
     present. The bookkeeping that survives ticks (marks, passthrough locations, assumption
-    counts) lives as duck-typed attributes on the ParseCache, beside its JSONL parse cache.
+    counts) lives as duck-typed attributes on the ParseCache. It is updated only for files whose
+    turns the engine holds, so the next tick tries the others again. Callers hold
+    ``parse_cache.tick_lock``.
     """
     usage = parse_cache.usage
     assert usage is not None, "build_snapshot_full opens the usage context before the first tick"
@@ -776,50 +832,36 @@ def _ingest_tick(
     # (0 of 56,626 keys over a 1,000-file sample) and within-file last-wins is
     # unchanged. Deltas are still ENQUEUED once per tick: the flusher's count
     # threshold must see them as one batch, not one per file.
-    tick_turns: list[Turn] = []
-    tick_sessions: list[Session] = []
+    deltas: list[_FileDelta] = []
     for p in edge_paths:
         try:
+            # The mtime from before the read: a line appended during it changes the file again.
+            mtime_ns = mtime_by_path[p] if mtime_by_path is not None and p in mtime_by_path else p.stat().st_mtime_ns
             file_events = list(parse_file(p))
-            # Prefer the caller's already-read mtime over a fresh stat().
-            parse_cache._last_mtime_ns_by_path[p] = (
-                mtime_by_path[p] if mtime_by_path is not None and p in mtime_by_path else p.stat().st_mtime_ns
+            delta_turns, delta_sessions, fired, accepted_passthrough_locs = derive_delta_turns(
+                file_events,
+                usage.engine.known_keys,
+                parse_cache._known_passthrough_locs,
             )
-            parse_cache._marks_dirty = True
         except OSError:
             continue
-        if not file_events:
+        except Exception as exc:  # a line of a shape never seen: this file waits, the others do not
+            if usage.engine.closed:
+                raise
+            log.warning("could not read %s; it will be tried again (%r)", p, exc)
             continue
-
-        delta_turns, delta_sessions, fired, accepted_passthrough_locs = derive_delta_turns(
-            file_events,
-            usage.engine.known_keys,
-            parse_cache._known_passthrough_locs,
-        )
         del file_events
-        # Track passthrough locations from the SAME source of truth as derive_delta_turns
+        # Passthrough locations come from the SAME source of truth as derive_delta_turns
         # (which knows about the synthetic-model and already-known filters).
-        parse_cache._known_passthrough_locs.update(accepted_passthrough_locs)
-        parse_cache._fired.update(fired)
-        tick_turns.extend(delta_turns)
-        tick_sessions.extend(delta_sessions)
+        deltas.append(_FileDelta(p, mtime_ns, delta_turns, delta_sessions, accepted_passthrough_locs, fired))
 
-    # First-seen metadata wins, as the hot tier's session map did.
-    new_infos: dict[str, SessionInfo] = {}
-    for s in tick_sessions:
-        if s.session_id not in new_infos and usage.index.get(s.session_id) is None:
-            new_infos[s.session_id] = SessionInfo(s.session_id, s.source_file, s.cwd, s.is_sidechain)
-    touched_sids = list(dict.fromkeys(t.session_id for t in tick_turns))
-    if tick_turns or new_infos:
-        usage.engine.add_turns(tick_turns, new_infos.values())
-    if new_infos:
-        usage.index.add(new_infos.values())
-    usage.rollups.invalidate(touched_sids)
+    accepted = _accepted_by_engine(usage, deltas) if deltas else []
+    tick_turns = [t for d in accepted for t in d.turns]
 
     # Queue this tick's deltas for background flush, as one batch.
     if flush_queue is not None and tick_turns:
         sessions_to_flush = []
-        for sid in touched_sids:
+        for sid in dict.fromkeys(t.session_id for t in tick_turns):
             info = usage.index.get(sid)
             if info is not None:
                 sessions_to_flush.append(
@@ -832,6 +874,12 @@ def _ingest_tick(
                     )
                 )
         flush_queue.enqueue(tick_turns, sessions_to_flush)
+
+    for d in accepted:
+        parse_cache._last_mtime_ns_by_path[d.path] = d.mtime_ns
+        parse_cache._marks_dirty = True
+        parse_cache._known_passthrough_locs.update(d.passthrough_locs)
+        parse_cache._fired.update(d.fired)
 
     # Sessions whose JSONL is no longer on disk are archived.
     usage.index.set_live_paths(paths)
@@ -922,11 +970,13 @@ def build_snapshot_full(
         paths = find_jsonl_files(dirs)
 
     usage = _usage_context(parse_cache)
-    _fired = _ingest_tick(parse_cache, paths, history_store, flush_queue, mtime_by_path)
     queries = usage.queries
-    # Before the first query: pushes each new session's grouped project into the engine.
-    # Without it a session added this tick would group under its raw cwd, or as "(unknown)".
-    usage.index.project_map()
+    with parse_cache.tick_lock:
+        _fired = _ingest_tick(parse_cache, paths, history_store, flush_queue, mtime_by_path)
+        # Before the first query: pushes each new session's grouped project into the engine.
+        # Without it a session added this tick would group under its raw cwd, or as "(unknown)".
+        usage.index.project_map()
+        parse_cache.first_tick_done = True
 
     daily_90d = _build_daily_series(queries.daily(TurnFilter(since=since_90d), fill_since=since_90d))
 

@@ -12,6 +12,8 @@ exactly the right rows for each of its four arguments.
 from __future__ import annotations
 
 import dataclasses
+import threading
+import time
 from collections import Counter
 from datetime import timedelta
 from pathlib import Path
@@ -23,6 +25,8 @@ pytest.importorskip("duckdb")
 from conftest import BASE, HAIKU, HOSTILE_CWD, HOSTILE_SKILL, HOSTILE_TOOL, _priced_turn
 
 from tokenol.engine import SessionInfo, UsageEngine
+from tokenol.engine.filters import TurnFilter
+from tokenol.engine.queries import UsageQueries
 from tokenol.engine.sessions import SessionIndex, SessionRollupCache
 from tokenol.enums import AssumptionTag
 from tokenol.model.events import (
@@ -67,7 +71,7 @@ def _fixture() -> tuple[list[Turn], list[SessionInfo]]:
         "msg_0:req_0", "s,1", BASE,
         usage=Usage(10, 20, 0, 0, 0),
         is_sidechain=False,
-        stop_reason="end_turn",
+        stop_reason="\\N",  # the staging file's own NULL mark, here as a real string
         assumptions=EMPTY_ASSUMPTIONS,
         tool_names=EMPTY_TOOL_NAMES,
         skill_names=EMPTY_SKILL_NAMES,
@@ -82,7 +86,7 @@ def _fixture() -> tuple[list[Turn], list[SessionInfo]]:
     # Deliberately not in time order: the engine, not the caller, orders a session.
     turns = [worked, interrupted, first, passthrough]
     sessions = [
-        SessionInfo("s,1", "/tmp/a,b.jsonl", HOSTILE_CWD, False),
+        SessionInfo("s,1", "/tmp/a,b.jsonl", HOSTILE_CWD + "\rlone return", False),
         SessionInfo("s2", "/tmp/c.jsonl", "/p/two", True),
     ]
     return turns, sessions
@@ -188,6 +192,9 @@ def test_engine_round_trip_known_keys_and_forget(mode: str, tmp_path: Path) -> N
         "msg_h:req_h", "s3", BASE + timedelta(days=1),
         usage=Usage(70, 30, 10, 0, 0), model=HAIKU, is_sidechain=False, stop_reason="end_turn",
     )
+    # A one-row batch whose first line break is a bare carriage return inside a value.
+    assert engine.add_turns([], [SessionInfo("s0", "/tmp/s0.jsonl", "/a\rb", False)]) == 0
+    assert ("s0", "/a\rb") in {(i.session_id, i.cwd) for i in engine.session_infos()}
     # An empty cwd is not a missing one; both must survive the CSV file.
     batch_sessions = [SessionInfo("s3", "/tmp/s3.jsonl", "", False), SessionInfo("s4", "", None, False)]
     assert engine.add_turns([*turns, newer, newer], batch_sessions) == 1
@@ -293,4 +300,88 @@ def _check_project_cwd_and_rollup_cache(turns: list[Turn], newer: Turn) -> None:
     assert len(reads) == 2  # ... but it was not cached, so the next ask recomputed
     cache.rollup("s3")
     assert len(reads) == 2
+    engine.close()
+
+
+def _small_turn(key: str, sid: str, usage: Usage | None = None) -> Turn:
+    return _priced_turn(key, sid, BASE, usage=usage or Usage(10, 5, 0, 0, 0), is_sidechain=False,
+                        stop_reason="end_turn")
+
+
+def test_a_store_with_no_turns_or_with_malformed_ones_still_opens(tmp_path: Path) -> None:
+    """One bad stored row, or none at all, must not keep the server from starting or answering."""
+    path = tmp_path / "h.duckdb"
+    HistoryStore(path).close()
+    UsageEngine.open(path).close()
+
+    store = HistoryStore(path)
+    store.flush([_small_turn("bad", "s", Usage(2**31 - 1, 2**31 - 1, 2**31 - 1, 2**31 - 1, 0)), _small_turn("ok", "s")], [])
+    with store._lock:
+        store._con.execute(
+            "UPDATE turns SET tool_use_count = 100000, assumptions = '[\"from_a_newer_version\"]', "
+            "tool_names = '{\"Bash\": 9000000000}' WHERE dedup_key = 'bad'"
+        )
+        store._con.execute("UPDATE turns SET cache_creation_1h_tokens = NULL WHERE dedup_key = 'ok'")
+    store.close()
+    engine = UsageEngine.open(path)
+    ok, bad = sorted(engine.session_turns("s"), key=lambda t: t.usage.input_tokens)
+    assert ok.usage == Usage(10, 5, 0, 0, 0), "a missing count must read as 0"
+    assert bad.tool_names["Bash"] > 0 and bad.assumptions == []
+    queries = UsageQueries(engine)
+    assert queries.totals(TurnFilter()).turns == 2  # priced: adds up the token columns
+    queries.billable_totals(TurnFilter())
+    engine.close()
+
+
+def test_writers_and_readers_on_several_threads_do_not_collide() -> None:
+    """The tick, a forget and the requests' project grouping all write the sessions table."""
+    engine = UsageEngine.open(None)
+    index = SessionIndex(engine)
+    base = [SessionInfo(f"s{i}", "f", f"/w/p{i % 20}/sub{i}", False) for i in range(600)]
+    engine.add_turns([_small_turn(f"k{i}", f"s{i}") for i in range(600)], base)
+    index.add(base)
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def run(step) -> None:
+        i = 0
+        while not stop.is_set():
+            try:
+                step(i)
+            except BaseException as exc:  # noqa: BLE001 - collected and asserted on below
+                errors.append(exc)
+                return
+            i += 1
+
+    def tick(i: int) -> None:
+        info = SessionInfo(f"n{i}", "f", f"/w/p{i % 20}", False)
+        engine.add_turns([_small_turn(f"nk{i}", info.session_id)], [info])
+        index.add([info])
+
+    threads = [threading.Thread(target=run, args=(step,)) for step in (tick, *[lambda _i: index.project_cwd("s1")] * 3)]
+    for t in threads:
+        t.start()
+    time.sleep(1.5)
+    stop.set()
+    for t in threads:
+        t.join()
+    assert errors == []
+    expected = index.project_map()
+    with engine.cursor() as cur:
+        assert dict(cur.execute("SELECT session_id, project_cwd FROM sessions").fetchall()) == expected
+
+    # A turn arriving for a session while it is being forgotten is kept. The tick sends no details
+    # for a session it already knows, so the engine must notice that the session is gone.
+    real = engine._refresh_session_index
+    late = threading.Thread(target=engine.add_turns, args=([_small_turn("late", "s1")], []))
+
+    def refresh_with_an_ingest_waiting() -> None:
+        late.start()
+        late.join(timeout=0.3)
+        real()
+
+    engine._refresh_session_index = refresh_with_an_ingest_waiting
+    assert engine.forget(session_ids=["s1"]) == 1
+    late.join()
+    assert [t.dedup_key for t in engine.session_turns("s1")] == ["late"]
     engine.close()

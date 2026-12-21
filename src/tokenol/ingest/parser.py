@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from collections import Counter
 from collections.abc import Iterator
@@ -26,6 +27,12 @@ UNKNOWN_TOOL = "__unknown__"
 # owned by the dedicated Skill dimension, so the Tools dimension excludes it.
 SKILL_TOOL = "Skill"
 COMPACTION_DROP_RATIO = 0.2
+# Half of a surrogate pair, what is left when text is cut inside an emoji, is legal in JSON, but
+# no database or HTTP response can encode it, so it is read as U+FFFD. Group 1 is what to keep:
+# an escaped backslash (so the text after it is not taken for an escape) and a whole pair.
+_SURROGATES = re.compile(
+    r"(\\\\|\\ud[89ab][0-9a-f]{2}\\ud[c-f][0-9a-f]{2})|\\ud[89a-f][0-9a-f]{2}", re.IGNORECASE
+)
 # Minimum length of a Windows drive-letter path prefix, e.g. "C:".
 _WINDOWS_DRIVE_PREFIX_LEN = 2
 
@@ -251,6 +258,8 @@ def parse_file(path: Path) -> Iterator[RawEvent]:
             raw_line = raw_line.strip()
             if not raw_line:
                 continue
+            if "\\ud" in raw_line or "\\uD" in raw_line:
+                raw_line = _SURROGATES.sub(lambda m: m[1] or r"\ufffd", raw_line)
             try:
                 ev = json.loads(raw_line)
             except json.JSONDecodeError:

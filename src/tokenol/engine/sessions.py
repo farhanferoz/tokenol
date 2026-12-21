@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Protocol
 
 from tokenol.metrics.rollups import SessionRollup, build_session_rollup
+from tokenol.metrics.thresholds import DEFAULTS
 from tokenol.metrics.verdicts import compute_verdict
 from tokenol.model.events import Session, Turn
 
@@ -115,7 +116,7 @@ def grouped_project_cwds(sessions: Sequence[_HasCwd]) -> dict[str, str]:
 
     if len(_GROUPED_CWD_CACHE) >= _GROUPED_CWD_CACHE_MAX:
         # Drop oldest entry (insertion order = oldest-first in CPython 3.7+).
-        _GROUPED_CWD_CACHE.pop(next(iter(_GROUPED_CWD_CACHE)))
+        _GROUPED_CWD_CACHE.pop(next(iter(_GROUPED_CWD_CACHE)), None)
     _GROUPED_CWD_CACHE[key] = result
     return result
 
@@ -125,40 +126,48 @@ class SessionIndex:
 
     The grouping is memoised and recomputed only when the session set changes; each
     recomputation is mirrored into the engine's ``sessions.project_cwd``.
+
+    Safe to use from several threads (request handlers, the tick, the warm-up). One lock covers
+    the sessions and everything derived from them, held while a derived value is computed and
+    written, so no older grouping can replace a newer one; a value is kept only once written.
     """
 
     def __init__(self, engine: UsageEngine) -> None:
         self._engine = engine
+        self._lock = threading.RLock()  # re-entered by replace_all -> add
         self._infos: dict[str, SessionInfo] = {}
         self._first_ts: dict[str, datetime] = {}
         self._ordered: list[SessionInfo] | None = None
         self._project_map: dict[str, str] | None = None
-        self._live_ids: frozenset[str] | None = None
+        self._live: tuple[frozenset[str], frozenset[str]] | None = None  # file stems, full paths
 
     def add(self, infos: Iterable[SessionInfo]) -> None:
         """Register sessions, replacing any with the same id. Resets order and grouping."""
-        for info in infos:
-            self._infos[info.session_id] = info
-        self._ordered = None
-        self._project_map = None
+        with self._lock:
+            for info in infos:
+                self._infos[info.session_id] = info
+            self._ordered = None
+            self._project_map = None
 
     def replace_all(self, infos: Iterable[SessionInfo]) -> None:
         """Drop every session, then register *infos* (after a forget removed some from the engine)."""
-        self._infos.clear()
-        self.add(infos)
+        with self._lock:
+            self._infos = {}  # swapped, not emptied: get() and session() read without the lock
+            self.add(infos)
 
     def get(self, session_id: str) -> SessionInfo | None:
         return self._infos.get(session_id)
 
     def all(self) -> list[SessionInfo]:
         """Sessions ordered by first turn time (the engine's ``min(ts)``), as the dashboard lists them."""
-        if self._ordered is None:
-            self._first_ts = self._engine.session_first_times()
-            self._ordered = sorted(
-                self._infos.values(),
-                key=lambda s: (self._first_ts.get(s.session_id, _NO_TURNS), s.session_id),
-            )
-        return list(self._ordered)
+        with self._lock:
+            if self._ordered is None:
+                self._first_ts = self._engine.session_first_times()
+                self._ordered = sorted(
+                    self._infos.values(),
+                    key=lambda s: (self._first_ts.get(s.session_id, _NO_TURNS), s.session_id),
+                )
+            return list(self._ordered)
 
     def session(self, session_id: str, turns: list[Turn]) -> Session:
         """The ``Session`` of *session_id* holding *turns*; an id the index lacks has empty metadata."""
@@ -173,18 +182,30 @@ class SessionIndex:
         )
 
     def set_live_paths(self, paths: Iterable[Path | str]) -> None:
-        """The JSONL files present now; a session whose file is not among them is archived."""
-        self._live_ids = frozenset(Path(p).stem for p in paths)
+        """The JSONL files present now; a session with no file among them is archived."""
+        present = [Path(p) for p in paths]
+        self._live = (frozenset(p.stem for p in present), frozenset(map(str, present)))
 
     def archived(self, session_id: str) -> bool:
-        return self._live_ids is not None and session_id not in self._live_ids
+        """Neither the file named after the session nor the one it was read from is there.
+
+        Both count: a resumed or sub-agent session is logged in a file with another name, and a
+        file can have moved since the history store recorded where it was.
+        """
+        if self._live is None:
+            return False
+        stems, files = self._live
+        info = self._infos.get(session_id)
+        return session_id not in stems and (info is None or info.source_file not in files)
 
     def project_map(self) -> dict[str, str]:
         """{session_id: grouped project cwd}."""
-        if self._project_map is None:
-            self._project_map = grouped_project_cwds(list(self._infos.values()))
-            self._engine.set_project_cwds(self._project_map)
-        return self._project_map
+        with self._lock:
+            if self._project_map is None:
+                grouping = grouped_project_cwds(list(self._infos.values()))
+                self._engine.set_project_cwds(grouping)
+                self._project_map = grouping
+            return self._project_map
 
     def project_cwd(self, session_id: str) -> str:
         return self.project_map().get(session_id, "(unknown)")
@@ -206,6 +227,7 @@ class SessionRollupCache:
     def __init__(self, engine: UsageEngine, index: SessionIndex) -> None:
         self._engine = engine
         self._index = index
+        self._thresholds: Mapping[str, float] = DEFAULTS
         self._lock = threading.Lock()
         self._cache: dict[str, SessionRollup] = {}
         self._generation: dict[str, int] = {}
@@ -213,6 +235,13 @@ class SessionRollupCache:
 
     def rollup(self, session_id: str) -> SessionRollup:
         return self.rollups([session_id])[0]
+
+    def set_thresholds(self, thresholds: Mapping[str, float]) -> None:
+        """Judge every session by *thresholds* from now on, the cached ones included."""
+        with self._lock:
+            self._thresholds = dict(thresholds)
+            for rollup in self._cache.values():
+                rollup.verdict = compute_verdict(rollup, self._thresholds)
 
     def cached_count(self) -> int:
         with self._lock:
@@ -231,12 +260,10 @@ class SessionRollupCache:
             turns_by_sid = self._engine.session_turns_many(batch)
             built: dict[str, SessionRollup] = {}
             for sid in batch:
-                session = self._index.session(sid, turns_by_sid.get(sid, []))
-                rollup = build_session_rollup(session)
-                rollup.verdict = compute_verdict(rollup)
-                built[sid] = rollup
+                built[sid] = build_session_rollup(self._index.session(sid, turns_by_sid.get(sid, [])))
             with self._lock:
                 for sid, rollup in built.items():
+                    rollup.verdict = compute_verdict(rollup, self._thresholds)
                     if started[sid] == (self._epoch, self._generation.get(sid, 0)):
                         self._cache[sid] = rollup
             have.update(built)

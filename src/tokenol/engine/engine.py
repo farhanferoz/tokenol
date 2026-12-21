@@ -116,11 +116,15 @@ class UsageEngine:
 
     def __init__(self, connection: duckdb.DuckDBPyConnection, mode: EngineMode) -> None:
         self.mode = mode
+        self.closed = False
         self._con = connection
         # Guards cursor creation only: a connection is not safe for two threads at once.
         self._connection_lock = threading.Lock()
-        # Serialises ingest and forget; reads never take it.
+        # Serialises every write: ingest, forget and the project grouping. Reads never take it.
         self._write_lock = threading.Lock()
+        self._gc_lock = threading.Lock()
+        self._gc_pauses = 0
+        self._gc_was_enabled = False
         self._models = ModelCatalog()
         self._writer = TurnTableWriter(release_free_memory)
         self._session_ix: dict[str, int] = {}
@@ -141,30 +145,41 @@ class UsageEngine:
         """
         started = time.monotonic()
         con = duckdb.connect()
-        if store_path is not None and store_path.exists():
-            try:
-                con.execute(f"ATTACH {sql_literal(str(store_path))} AS {_STORE_ALIAS} (READ_ONLY)")
-            except duckdb.IOException as exc:
-                con.close()
-                raise_if_lock_conflict(exc, store_path)
-                raise
-            engine = cls(con, EngineMode.READ_ONLY_STORE)
-            engine._load(_STORE_ALIAS)
-            con.execute(f"DETACH {_STORE_ALIAS}")
-        else:
-            engine = cls(con, EngineMode.MEMORY)
+        try:
+            if store_path is not None and store_path.exists():
+                try:
+                    con.execute(f"ATTACH {sql_literal(str(store_path))} AS {_STORE_ALIAS} (READ_ONLY)")
+                except duckdb.IOException as exc:
+                    raise_if_lock_conflict(exc, store_path)
+                    raise
+                engine = cls(con, EngineMode.READ_ONLY_STORE)
+                engine._load(_STORE_ALIAS)
+                con.execute(f"DETACH {_STORE_ALIAS}")
+            else:
+                engine = cls(con, EngineMode.MEMORY)
+        except BaseException:
+            con.close()  # else the read-only attachment keeps a writer in this process off the file
+            raise
         log.info("usage engine open in %s mode after %.1f s", engine.mode.value, time.monotonic() - started)
         return engine
 
     def close(self) -> None:
         """Free the engine's tables (and, when it owns it, the connection)."""
         with self._connection_lock:
-            self._con.close()
+            self.closed = True  # cursor() refuses from here on, which ends a tick still running
+            try:
+                self._con.close()
+            except duckdb.Error as exc:
+                # DuckDB 2 refuses while another thread is inside a call; the memory then goes
+                # when that call and the connection do.
+                log.debug("usage engine closed while still in use: %s", exc)
 
     @contextmanager
     def cursor(self) -> Iterator[duckdb.DuckDBPyConnection]:
-        """A cursor whose default catalog is the engine's. Reads go through here."""
+        """A cursor whose default catalog is the engine's. Each statement sees the tables as they are then."""
         with self._connection_lock:  # creating the cursor is the only step under the lock
+            if self.closed:
+                raise duckdb.ConnectionException("the usage engine is closed")
             cur = self._con.cursor()
         try:
             cur.execute(f"USE {ENGINE_CATALOG}")
@@ -181,6 +196,32 @@ class UsageEngine:
             cur.rollback()
             raise
         cur.commit()
+
+    @contextmanager
+    def snapshot(self) -> Iterator[duckdb.DuckDBPyConnection]:
+        """A cursor for reads of several statements: all of them see the same state of the tables."""
+        with self.cursor() as cur, self._transaction(cur):
+            yield cur
+
+    @contextmanager
+    def _gc_paused(self) -> Iterator[None]:
+        """Pause the cyclic collector while any thread is inside.
+
+        Counted, because the switch is process-wide: two overlapping readers that each restored
+        "how I found it" could leave it off for good.
+        """
+        with self._gc_lock:
+            if self._gc_pauses == 0:
+                self._gc_was_enabled = gc.isenabled()
+                gc.disable()
+            self._gc_pauses += 1
+        try:
+            yield
+        finally:
+            with self._gc_lock:
+                self._gc_pauses -= 1
+                if self._gc_pauses == 0 and self._gc_was_enabled:
+                    gc.enable()
 
     # -- loading and ingest --------------------------------------------------
 
@@ -298,10 +339,20 @@ class UsageEngine:
         given = sum(x for x in (session_ids is not None, cwd is not None, older_than is not None, bool(all)))
         if given != 1:
             raise ValueError("forget requires exactly one of: session_ids, cwd, older_than, all")
-        with self._write_lock, self.cursor() as cur, self._transaction(cur):
+        with self._write_lock:
+            dropped = self._forget_rows(session_ids, cwd, older_than, all)
+            # Under the same lock: an ingest between the delete and this re-read would be lost from
+            # the index, and its session then written a second time under a new number.
+            self._refresh_session_index()
+        return dropped
+
+    def _forget_rows(
+        self, session_ids: list[str] | None, cwd: str | None, older_than: datetime | None, everything: bool
+    ) -> int:
+        with self.cursor() as cur, self._transaction(cur):
             params: list = []
             session_clause = ""  # which session rows go (none for older_than: decided afterwards)
-            if all:
+            if everything:
                 doomed = "TRUE"
                 session_clause = "TRUE"
             elif session_ids is not None:
@@ -341,7 +392,6 @@ class UsageEngine:
                     )
             else:
                 cur.execute(f"DELETE FROM {SESSIONS_TABLE} WHERE {session_clause}", params)
-        self._refresh_session_index()
         return dropped
 
     # -- one session ---------------------------------------------------------
@@ -367,20 +417,16 @@ class UsageEngine:
         One set of statements per chunk of ``SESSION_CHUNK`` sessions instead of per
         session: a statement costs ~8 ms of fixed overhead however few rows it returns.
         """
-        wanted = {sid: self._session_ix[sid] for sid in dict.fromkeys(session_ids) if sid in self._session_ix}
+        index = self._session_ix  # one read: a forget replaces the dict
+        wanted = {sid: index[sid] for sid in dict.fromkeys(session_ids) if sid in index}
         sids = list(wanted)
         result: dict[str, list[Turn]] = {}
         # Building ~700k long-lived objects makes the cyclic collector rescan them over and
         # over: measured 8.2 s with it on, 4.4 s off, for every session on the real store.
-        was_enabled = gc.isenabled()
-        gc.disable()
-        try:
+        with self._gc_paused():
             for start in range(0, len(sids), SESSION_CHUNK):
                 chunk = sids[start : start + SESSION_CHUNK]
                 result.update(self._read_session_chunk({wanted[sid]: sid for sid in chunk}))
-        finally:
-            if was_enabled:
-                gc.enable()
         return result
 
     def _read_session_chunk(self, sid_by_ix: dict[int, str]) -> dict[str, list[Turn]]:
@@ -389,7 +435,7 @@ class UsageEngine:
         ixs = ", ".join(str(ix) for ix in sid_by_ix)
         tool, skill = NameKind.TOOL.value, NameKind.SKILL.value
         stop = NameKind.STOP_REASON.value
-        with self.cursor() as cur:
+        with self.snapshot() as cur:
             rows = cur.execute(
                 f"""SELECT t.turn_id, t.dedup_key, t.ts, m.model, t.input_tokens, t.output_tokens,
                     t.cache_read_tokens, t.cache_creation_tokens, t.cache_creation_1h_tokens,
@@ -464,7 +510,7 @@ class UsageEngine:
         """Write each session's grouped project cwd (session_id -> cwd) in one transaction."""
         if not mapping:
             return
-        with self.cursor() as cur, self._transaction(cur):
+        with self._write_lock, self.cursor() as cur, self._transaction(cur):
             cur.execute(
                 f"UPDATE {SESSIONS_TABLE} SET project_cwd = i.project_cwd FROM "
                 "(SELECT unnest(?) AS session_id, unnest(?) AS project_cwd) i "

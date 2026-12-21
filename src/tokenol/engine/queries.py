@@ -539,7 +539,7 @@ class UsageQueries:
                 FROM ft JOIN {TOOL_CALLS_TABLE} c ON c.turn_id = ft.turn_id
                 JOIN {NAMES_TABLE} n ON n.kind = {_TOOL_KIND} AND n.name_id = c.tool_id)"""
         unknown = sql_literal(UNKNOWN_TOOL)
-        with self._engine.cursor() as cur:
+        with self._engine.snapshot() as cur:
             per_tool = cur.execute(
                 f"""WITH {cte}, {per_pair}
                 SELECT coalesce(a.name, b.name), coalesce(sum(a.cost), 0), count(a.turn_id),
@@ -614,7 +614,7 @@ class UsageQueries:
         if tool_id is None:
             return []
         where, params = f.where()
-        recent = datetime(1, 1, 1) if recent_since is None else recent_since.replace(tzinfo=None)
+        recent = datetime(1, 1, 1) if recent_since is None else naive_utc(recent_since)
         with self._engine.cursor() as cur:
             rows = cur.execute(
                 f"""SELECT {_LABEL_SQL[GroupKey.PROJECT]}, {_LABEL_SQL[GroupKey.MODEL]},
@@ -667,7 +667,7 @@ class UsageQueries:
         """Cost, calls and last activity per skill; a turn's full cost goes to its attributed skill."""
         where, params = f.where()
         sk = f"sk.kind = {_SKILL_KIND} AND sk.name_id"
-        with self._engine.cursor() as cur:
+        with self._engine.snapshot() as cur:
             attributed = cur.execute(
                 f"""SELECT sk.name, sum({_P}.cost_usd), max({_T}.ts), sum({_T}.input_tokens + {_T}.output_tokens)
                 {self._from(True)} JOIN {NAMES_TABLE} sk ON {sk} = {_T}.attribution_skill_id
@@ -723,7 +723,7 @@ class UsageQueries:
             return SkillDetail(0, 0, [])
         recent = datetime(1, 1, 1) if recent_since is None else naive_utc(recent_since)
         where, params = f.where()
-        with self._engine.cursor() as cur:
+        with self._engine.snapshot() as cur:
             ((invocations, recent_invocations),) = cur.execute(
                 f"""SELECT coalesce(sum(c.n), 0), coalesce(sum(c.n) FILTER (WHERE {_T}.ts >= ?), 0)
                 {self._from(False)}

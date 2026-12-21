@@ -73,7 +73,7 @@ class TurnFilter:
         if self.since_ts is not None:
             clauses.append(f"{t}.ts >= ?")
             params.append(naive_utc(self.since_ts))
-        if self.until is not None:
+        if self.until is not None and self.until < date.max:  # no day follows the last one
             clauses.append(f"{t}.ts < ?")
             params.append(datetime.combine(self.until + timedelta(days=1), time.min))
         if self.projects:

@@ -64,6 +64,21 @@ def _forget_from_engine(usage: UsageContext, forget_args: dict) -> None:
     usage.rollups.clear()
 
 
+def _apply_forget(cache: ParseCache, store: HistoryStore, forget_args: dict) -> None:
+    """Forget from the store, the engine and, for everything, the read marks, with no tick in between."""
+    with cache.tick_lock:
+        store.forget(**forget_args)
+        if cache.usage is not None:
+            _forget_from_engine(cache.usage, forget_args)
+        if forget_args.get("all"):
+            cache._known_passthrough_locs = set()
+            # The store is empty now, so every file must be read again
+            # on the next start. A surviving mark would skip it forever.
+            cache._last_mtime_ns_by_path = {}
+            cache._marks_dirty = False
+            clear_marks()
+
+
 class _Subscriber:
     __slots__ = ("queue",)
 
@@ -269,16 +284,7 @@ class SnapshotBroadcaster:
                 forget_args = {}
 
             if forget_args:
-                await loop.run_in_executor(None, lambda: store.forget(**forget_args))
-                if cache.usage is not None:
-                    await loop.run_in_executor(None, _forget_from_engine, cache.usage, forget_args)
-                if req.kind == "all":
-                    cache._known_passthrough_locs = set()
-                    # The store is empty now, so every file must be read again
-                    # on the next start. A surviving mark would skip it forever.
-                    cache._last_mtime_ns_by_path = {}
-                    cache._marks_dirty = False
-                    clear_marks()
+                await loop.run_in_executor(None, _apply_forget, cache, store, forget_args)
 
             if self._on_forget is not None:
                 self._on_forget()

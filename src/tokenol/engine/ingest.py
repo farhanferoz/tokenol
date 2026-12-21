@@ -3,9 +3,8 @@
 Both paths end in the same ``TurnTableWriter``, which reads rows shaped like the
 store's ``turns`` table (strings and JSON) and writes the engine's id-coded tables.
 The store is that shape already; Python ``Turn``s are written to a temporary CSV
-file with the standard ``csv`` module (its quoting handles commas, quotes and
-newlines in cwd, tool and model strings) and bulk-loaded with ``COPY``, never
-inserted row by row (``executemany`` measured 370x slower).
+file, every string quoted so that no content can break the load, and bulk-loaded
+with ``COPY``, never inserted row by row (``executemany`` measured 370x slower).
 
 Searched before writing: ``persistence.store._turn_row`` already encodes a Turn
 as one store row (JSON maps included), so the CSV path reuses it rather than
@@ -15,7 +14,6 @@ column order and the default for a column an old file lacks.
 
 from __future__ import annotations
 
-import csv
 import json
 import logging
 import os
@@ -49,11 +47,15 @@ from tokenol.persistence.store import HistoryStore, _turn_row
 
 log = logging.getLogger(__name__)
 
-# Written for a Python None; DuckDB reads it back as NULL. An empty field would
-# make "" and NULL indistinguishable, and a cwd of "" is not a missing cwd.
+# Written, unquoted, for a Python None; DuckDB reads it back as NULL. Strings are always
+# quoted, so a string that happens to hold these characters stays a string.
 CSV_NULL = "\\N"
 INT32_MAX = 2**31 - 1
 INT16_MAX = 2**15 - 1
+# The four token columns are INTEGER and the queries add up to four of them, so each is held
+# to a quarter of the type's range: no malformed count can then overflow a sum. Real counts
+# stay below the context window, hundreds of times smaller.
+TOKENS_MAX = INT32_MAX // 4
 # A write of more rows than this is "bulk": memory is returned to the operating
 # system between its statements and after it. Measured on the real store, the
 # three child inserts peaked at 2.7 GB without trimming between them.
@@ -85,6 +87,7 @@ _STAGE_COLUMN_TYPES: tuple[tuple[str, str], ...] = (
 if [c for c, _ in _STAGE_COLUMN_TYPES] != [c for c, _ in HistoryStore._TURN_COLUMNS]:
     raise RuntimeError("staging columns must match the store's turns columns, in order")
 
+_KNOWN_TAGS = frozenset(tag.value for tag in AssumptionTag)
 _TS_COLUMN = 1  # position of ``ts`` in a store row
 
 
@@ -95,14 +98,18 @@ def naive_utc(moment: datetime) -> datetime:
     return moment.astimezone(timezone.utc).replace(tzinfo=None)
 
 
-def _cell(value: object) -> object:
+def _cell(value: object) -> str:
+    """One CSV field. Not the csv module: its minimal quoting leaves a lone carriage return bare,
+    which the loader rejects, and it cannot leave None unquoted while quoting every string."""
     if value is None:
         return CSV_NULL
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, datetime):
         return value.isoformat(sep=" ")
-    return value
+    if isinstance(value, str):
+        return '"' + value.replace('"', '""') + '"'
+    return repr(value)
 
 
 @contextmanager
@@ -112,9 +119,8 @@ def staged_csv(rows: Iterable[Sequence[object]]) -> Iterator[Path]:
     path = Path(name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-            writer = csv.writer(fh, lineterminator="\n")  # QUOTE_MINIMAL
             for row in rows:
-                writer.writerow([_cell(v) for v in row])
+                fh.write(",".join(map(_cell, row)) + "\n")
         yield path
     finally:
         path.unlink(missing_ok=True)
@@ -127,15 +133,24 @@ def sql_literal(text: str) -> str:
 def _copy_csv(cur, table: str, path: Path) -> None:
     cur.execute(
         f"COPY {table} FROM {sql_literal(str(path))} "
-        # The dialect is stated, not sniffed: csv.writer's QUOTE_MINIMAL with a
-        # doubled-quote escape, which is also what a sniffer would have to guess.
+        # The dialect is stated, not sniffed: it is the one ``_cell`` writes. The line ending
+        # above all: unstated, DuckDB takes the first \r or \n it meets for it, even inside quotes.
         f"(FORMAT csv, HEADER false, AUTO_DETECT false, DELIMITER ',', QUOTE '\"', "
-        f"ESCAPE '\"', NULL {sql_literal(CSV_NULL)})"
+        f"ESCAPE '\"', NULL {sql_literal(CSV_NULL)}, NEW_LINE '\\n', ALLOW_QUOTED_NULLS false)"
     )
 
 
-def _clamped(column: str) -> str:
-    return f"least(s.{column}, {INT32_MAX})::INTEGER"
+def _clamped(value: str, maximum: int, sql_type: str) -> str:
+    """*value* held to 0..*maximum*; a missing one is 0 (``least`` alone would make it the maximum)."""
+    return f"greatest(least(coalesce({value}, 0), {maximum}), 0)::{sql_type}"
+
+
+def _tokens(column: str) -> str:
+    return _clamped(f"s.{column}", TOKENS_MAX, "INTEGER")
+
+
+def _count(value: str) -> str:
+    return _clamped(value, INT16_MAX, "SMALLINT")
 
 
 class TurnTableWriter:
@@ -149,7 +164,10 @@ class TurnTableWriter:
         # A bulk write also returns memory after the name scan and the turns insert: on the
         # real store (711 k turns) they leave ~800 MB of freed heap that set the start-up
         # peak (~1.0 GB, against ~750 MB with these two trims).
-        bulk = cur.execute(f"SELECT count(*) FROM {relation}").fetchone()[0] > BULK_INGEST_ROWS
+        incoming = cur.execute(f"SELECT count(*) FROM {relation}").fetchone()[0]
+        if not incoming:  # a store file can exist with no turns in it
+            return 0
+        bulk = incoming > BULK_INGEST_ROWS
         self._add_names(cur, relation)
         if bulk:
             self._release_memory()
@@ -187,14 +205,21 @@ class TurnTableWriter:
         )
 
     def _assumption_bits(self, cur, relation: str) -> str:
-        """Temp table mapping each distinct stored tag list to its bit set (a handful of rows)."""
+        """Temp table mapping each distinct stored tag list to its bit set (a handful of rows).
+
+        A tag this version does not know (a store written by a newer one) is dropped with a
+        warning: a tag is a note on a turn, no reason to refuse the whole history.
+        """
         cur.execute(
             f"SELECT DISTINCT coalesce(s.assumptions::VARCHAR, '[]') FROM {relation} s"
         )
-        mapping = [
-            (text, encode_assumptions(AssumptionTag(v) for v in json.loads(text)))
-            for (text,) in cur.fetchall()
-        ]
+        mapping: list[tuple[str, int]] = []
+        for (text,) in cur.fetchall():
+            tags = json.loads(text)
+            unknown = [v for v in tags if v not in _KNOWN_TAGS]
+            if unknown:
+                log.warning("ignoring assumption tags this version does not know: %s", ", ".join(map(str, unknown)))
+            mapping.append((text, encode_assumptions(AssumptionTag(v) for v in tags if v in _KNOWN_TAGS)))
         cur.execute(f"CREATE TEMP TABLE {ASSUMPTION_BITS_TABLE} (src VARCHAR, bits INTEGER)")
         cur.executemany(f"INSERT INTO {ASSUMPTION_BITS_TABLE} VALUES (?, ?)", mapping)
         return ASSUMPTION_BITS_TABLE
@@ -203,18 +228,18 @@ class TurnTableWriter:
         stop, skill = NameKind.STOP_REASON.value, NameKind.SKILL.value
         # The context pool of the clamped, stored token counts, as the priced view sees it.
         pool = " + ".join(
-            f"{_clamped(c)}::BIGINT" for c in ("input_tokens", "cache_read_tokens", "cache_creation_tokens")
+            f"{_tokens(c)}::BIGINT" for c in ("input_tokens", "cache_read_tokens", "cache_creation_tokens")
         )
         rate_on = rate_match_on("rt", "m.model_id", "s.ts", f"({pool})")
         sql = f"""INSERT INTO {TURNS_TABLE}
             SELECT * FROM (
                 SELECT {base} + row_number() OVER (ORDER BY s.ts, s.dedup_key) - 1 AS turn_id,
                     s.dedup_key, s.ts, ss.session_ix, m.model_id,
-                    {_clamped("input_tokens")}, {_clamped("output_tokens")},
-                    {_clamped("cache_read_tokens")}, {_clamped("cache_creation_tokens")},
-                    {_clamped("cache_creation_1h_tokens")},
+                    {_tokens("input_tokens")}, {_tokens("output_tokens")},
+                    {_tokens("cache_read_tokens")}, {_tokens("cache_creation_tokens")},
+                    {_tokens("cache_creation_1h_tokens")},
                     s.is_sidechain, s.is_interrupted, sr.name_id,
-                    s.tool_use_count::SMALLINT, s.tool_error_count::SMALLINT,
+                    {_count("s.tool_use_count")}, {_count("s.tool_error_count")},
                     coalesce(s.unattributed_input_tokens, 0), coalesce(s.unattributed_output_tokens, 0),
                     sk.name_id, ab.bits, rt.rate_ix
                 FROM {relation} s
@@ -256,7 +281,7 @@ class TurnTableWriter:
         ):
             cur.execute(
                 f"""INSERT INTO {table}
-                SELECT t.turn_id, n.name_id, least(je.value::INTEGER, {INT16_MAX})::SMALLINT
+                SELECT t.turn_id, n.name_id, {_count("TRY_CAST(je.value AS BIGINT)")}
                 FROM {relation} s {new_turn}
                 CROSS JOIN json_each(s.{column}) AS je
                 JOIN {NAMES_TABLE} n ON n.kind = '{kind}' AND n.name = je.key"""

@@ -79,6 +79,8 @@ def test_jsonl_deletion_preserves_snapshot(tmp_path: Path) -> None:
     proj.mkdir(parents=True)
     _write_session(proj, "sid-A", "/proj/a", "claude-sonnet-4-6", "2026-05-01T12:00:00Z", "1")
     _write_session(proj, "sid-B", "/proj/b", "claude-opus-4-7", "2026-05-01T13:00:00Z", "2")
+    # A resumed or sub-agent session lives in a file that is not named after it.
+    (proj / "sid-B.jsonl").rename(proj / "agent-b.jsonl")
 
     store_path = tmp_path / "h.duckdb"
     store = HistoryStore(store_path)

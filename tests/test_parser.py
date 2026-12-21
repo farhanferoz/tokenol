@@ -36,6 +36,16 @@ def test_parse_captures_cwd_from_any_event_type(tmp_path):
     assert events[1].cwd == "/repo/sub"
 
 
+def test_half_an_emoji_is_read_as_a_replacement_character(tmp_path):
+    """Text cut inside an emoji leaves half a surrogate pair, which nothing downstream can encode."""
+    p = tmp_path / "cut.jsonl"
+    p.write_text(
+        r'{"type":"user","timestamp":"2026-04-14T10:00:00Z","sessionId":"s1","cwd":"/\ud83d\ude00/\ud83d/\uDE00x/\\ud83d\ude00"}' "\n"
+    )
+    (event,) = parse_file(p)
+    assert event.cwd == "/\U0001f600/\ufffd/\ufffdx/\\ud83d\ufffd"  # the last is a backslash, then half a pair
+
+
 def test_parse_interrupted():
     events = list(parse_file(FIXTURES / "interrupted.jsonl"))
     assert len(events) == 1

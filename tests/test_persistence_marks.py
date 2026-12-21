@@ -18,10 +18,10 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import seed_history_store
+from conftest import engine_turns, seed_history_store
 
 import tokenol.serve.state as _state_mod
-from tokenol.engine import UsageContext
+from tokenol.engine import UsageContext, UsageEngine
 from tokenol.serve.state import ParseCache, build_snapshot_full
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
@@ -109,7 +109,30 @@ async def test_marks_are_saved_only_after_the_flush_is_written(persist_setup, mo
     monkeypatch.setattr(_state_mod, "parse_file", flaky)
     cache = ParseCache()
 
+    # Nor may a file whose turns the engine refuses: it is tried again, and holds back no other.
+    refused = src.with_name("refused.jsonl")
+    refused.write_text(src.read_text().replace("sess-001", "sess-refused").replace("msg-", "msg-r-"))
+    others = [src.with_name(f"other{i}.jsonl") for i in range(30)]
+    for i, other in enumerate(others):
+        other.write_text(src.read_text().replace("msg-", f"msg-{i}-"))
+    real_add = UsageEngine.add_turns
+    writes: list[int] = []
+
+    def picky(engine, turns, sessions):
+        writes.append(len(turns))
+        if any(t.session_id == "sess-refused" for t in turns):
+            raise RuntimeError("simulated engine failure")
+        return real_add(engine, turns, sessions)
+
+    with monkeypatch.context() as m:
+        m.setattr(UsageEngine, "add_turns", picky)
+        build_snapshot_full(cache, history_store=store, flush_queue=queue)
+    assert set(cache._last_mtime_ns_by_path) == {src, *others}
+    assert len(engine_turns(cache.usage)) == 31 * BASIC_JSONL_TURNS
+    assert len(writes) <= 12, "one refused file must not cost a write for every other file"
+
     build_snapshot_full(cache, history_store=store, flush_queue=queue)  # parses, enqueues
+    assert len(engine_turns(cache.usage)) == 32 * BASIC_JSONL_TURNS, "the refused file was not tried again"
     assert not marks_path().exists(), "marks written before the turns were flushed"
 
     build_snapshot_full(cache, history_store=store, flush_queue=queue)  # still unflushed
@@ -120,7 +143,7 @@ async def test_marks_are_saved_only_after_the_flush_is_written(persist_setup, mo
     build_snapshot_full(cache, history_store=store, flush_queue=queue)  # first tick after the write
     assert marks_path().is_file()
     saved = json.loads(marks_path().read_text())
-    assert saved == {str(src): src.stat().st_mtime_ns}, "only the file that was read may be marked"
+    assert saved == {str(p): p.stat().st_mtime_ns for p in (src, refused, *others)}, "only a file that was read may be marked"
 
 
 @pytest.mark.asyncio

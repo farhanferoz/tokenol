@@ -12,6 +12,8 @@ the key is (path, size, mtime_ns), so the mtimes edge selection needs are in it.
 
 from __future__ import annotations
 
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from conftest import engine_sessions, engine_turns
@@ -94,3 +96,23 @@ def test_new_file_is_still_picked_up_on_the_next_tick(tmp_path, monkeypatch) -> 
     second = engine_turns(cache.usage)
 
     assert len(second) > len(first), "a newly added file was not picked up"
+
+
+def test_two_builds_at_once_read_each_file_once(tmp_path, monkeypatch) -> None:
+    """Each dashboard period has its own producer; their ticks must take turns, not repeat the work."""
+    root = _corpus(tmp_path)
+    monkeypatch.setattr(state_mod, "get_config_dirs", lambda all_projects=False: [root])
+    parsed: list[Path] = []
+    real = state_mod.parse_file
+
+    def slow(path):
+        parsed.append(path)
+        time.sleep(0.2)  # long enough for the other build to reach the same file
+        return real(path)
+
+    monkeypatch.setattr(state_mod, "parse_file", slow)
+    cache = ParseCache()
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda period: build_snapshot_full(cache, period=period), ("all", "30d")))
+    assert len(results) == 2
+    assert len(parsed) == 1, "both builds parsed the same file"

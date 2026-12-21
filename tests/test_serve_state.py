@@ -9,6 +9,7 @@ pytest.importorskip("duckdb")
 
 from collections import Counter
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -878,7 +879,7 @@ def test_derive_delta_turns_skips_known_passthroughs() -> None:
     ts = datetime(2026, 5, 1, 12, 0, tzinfo=timezone.utc)
     events = [
         _ev(sid="s", msg_id=None, req_id=None, ts=ts, source="/x.jsonl", line=4),
-        _ev(sid="s", msg_id=None, req_id=None, ts=ts, source="/x.jsonl", line=7),
+        replace(_ev(sid="s", msg_id=None, req_id=None, ts=ts, source="/x.jsonl", line=7), uuid=None),
     ]
     turns, _, _, _ = derive_delta_turns(
         events,
@@ -887,7 +888,7 @@ def test_derive_delta_turns_skips_known_passthroughs() -> None:
     )
     # Line 4 known → skipped; line 7 emitted as a new passthrough turn.
     assert len(turns) == 1
-    assert turns[0].dedup_key  # passthroughs use uuid or id() as fallback
+    assert turns[0].dedup_key == "passthrough:/x.jsonl:7"  # its place in the log; an id() would repeat
 
 
 def test_derive_delta_turns_emits_session_metadata_for_new_sids() -> None:
