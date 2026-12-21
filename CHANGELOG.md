@@ -4,14 +4,18 @@ All notable changes to tokenol are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.9.0 — 2026-12-21
 
 ### Changed
 
 - **`tokenol serve` holds far less memory, and its answers come from one in-memory DuckDB
   table instead of Python objects.** On a 711,000-turn history store, replaying the dashboard's
   snapshot sequence took 663 MB resident against 1,512 MB on 0.8.5, and 358 MB after a cold
-  all-session rollup. 0.8.5 held 1,407 MB on the laptop with `--persist` and the dashboard open.
+  all-session rollup. On a laptop with `--persist` and a history of 1.01 million turns it held
+  669 MB after eleven hours, where 0.8.6 held 2,396 MB three minutes after starting.
+- **Every page measured is faster on a long history.** On the same laptop: the 30-day dashboard
+  0.37 s against 1.13 s, the "All" dashboard 0.51 s against 2.12 s, and the largest project's
+  "All" page 0.74 s against 5.22 s.
 - **"All" now covers all stored history.** The dashboard's "All" period and the model, tool,
   skill and search pages used to stop at the last 90 days of stored turns; they now include
   everything in the store (on the measured store, 185,681 turns worth $23,643 of $91,265).
@@ -24,6 +28,26 @@ All notable changes to tokenol are documented here. The format follows
   is enough for `--persist`. The `persist` extra still exists and is empty, so existing install
   commands keep working.
 - The `hot_window_days` preference is still accepted but no longer used: there is no hot window.
+- **A message logged a second time with larger usage keeps its first figures until a restart**, in
+  plain `serve` too; before, only a server with a history store did so. In a sample of 118,175
+  real messages one was logged that way.
+- **A resumed or sub-agent session is no longer shown as archived** while the file it was read
+  from is still there, whatever that file is called.
+
+### Added
+
+- **The session verdict limits are settings.** The limits behind the runaway, context-creep,
+  tool-error and sidechain verdicts are now `verdict_*` entries of the `thresholds` preference,
+  with the same defaults as before. The dashboard applies a change at once and
+  `tokenol sessions` uses the same limits.
+
+### Fixed
+
+- **Overlapping dashboard updates no longer read the same files twice.** Each open period (today,
+  7 days, 30 days, all) refreshes on its own; the refreshes now take turns.
+- **A damaged log line or stored row cannot stop the dashboard.** Text cut in the middle of an
+  emoji, impossible token counts and tags written by a newer version are read as far as they
+  make sense.
 
 ## 0.8.6 — 2026-12-21
 

@@ -211,7 +211,7 @@ The `verdict_*` entries are the limits behind the [session verdicts](#what-it-de
 
 `tick_seconds` (default 5) is how often the server stat-checks the JSONL files for changes (cheap). The full snapshot only rebuilds on a detected change or once per ~60 s heartbeat — so a long `tick_seconds` mainly reduces stat-syscall noise, not rebuild cost.
 
-`reference_usd` (default 50) is the $/window alarm threshold, and `hot_window_days` (default 90) is the persistent-history hot tier described above. The command-line flags `--tick` and `--reference` of `tokenol serve` take the same defaults.
+`reference_usd` (default 50) is the $/window alarm threshold; `hot_window_days` is accepted but no longer used. The command-line flags `--tick` and `--reference` of `tokenol serve` take the same defaults.
 
 Environment variables:
 
