@@ -25,6 +25,22 @@ All notable changes to tokenol are documented here. The format follows
   commands keep working.
 - The `hot_window_days` preference is still accepted but no longer used: there is no hot window.
 
+## 0.8.6 — 2026-12-21
+
+### Fixed
+
+- **Claude Fable 5.2, Opus 5.6 and Sonnet 5.6 were priced as older, dearer models.** None had a
+  pricing entry, so each fell back to a sibling and was flagged as an estimate. Fable 5.2 was
+  priced as Fable 5: 25% too high on input, output and cache writes, and five times too high on
+  cache reads ($1.00 instead of $0.20 per million tokens). Opus 5.6 was priced as Opus 5 (25% too
+  high, 2.5 times on cache reads) and Sonnet 5.6 as Sonnet 5 (twice the rate on cache reads). Each
+  now has its own rates, verified against Anthropic's pricing page on 2026-12-21. Past usage is
+  repriced automatically.
+- **The source package on PyPI held files that are not part of tokenol.** It picked up untracked
+  local files from the build folder, such as editor settings and working notes; none contained
+  credentials. It now includes only the code, tests, docs and changelog. The wheel, which
+  `pip install` uses, was not affected.
+
 ## 0.8.5 — 2026-11-01
 
 ### Changed

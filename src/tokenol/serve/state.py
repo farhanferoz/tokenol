@@ -488,8 +488,8 @@ def _disambiguate_cwd_labels(cwds: set[str] | list[str]) -> dict[str, str]:
     """Return {cwd: label} where each label is the shortest path suffix unique among *cwds*.
 
     Non-colliding cwds get the plain basename. Colliding ones get parent segments
-    prepended until each is globally unique — e.g. ``/.../mercor/agentic-bench-gh8nb``
-    and ``/.../agentic-bench-gh8nb`` resolve to ``mercor/agentic-bench-gh8nb`` and
+    prepended until each is globally unique — e.g. ``/.../clientco/agentic-bench-gh8nb``
+    and ``/.../agentic-bench-gh8nb`` resolve to ``clientco/agentic-bench-gh8nb`` and
     ``dev/agentic-bench-gh8nb`` respectively.
     """
     labels = {cwd: _cwd_basename(cwd) for cwd in cwds}

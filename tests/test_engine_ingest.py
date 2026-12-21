@@ -245,7 +245,7 @@ def test_engine_round_trip_known_keys_and_forget(mode: str, tmp_path: Path) -> N
 
 def _check_project_cwd_and_rollup_cache(turns: list[Turn], newer: Turn) -> None:
     """Project grouping is mirrored into the engine; a cached rollup lives until invalidated."""
-    home = "/home/ff235"
+    home = "/home/someuser"
     sessions = [
         SessionInfo("s,1", "/tmp/a.jsonl", "/p/two/deep", False),  # nested: groups under /p/two
         SessionInfo("s2", "/tmp/c.jsonl", "/p/two", True),

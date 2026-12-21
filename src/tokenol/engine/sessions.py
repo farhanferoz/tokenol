@@ -31,7 +31,7 @@ class SessionInfo:
 
 
 # Root-level directories whose immediate children are user/mount homes, not
-# projects: "/home/ff235" and "/mnt/scratch" group projects, they are not one.
+# projects: "/home/<user>" and "/mnt/scratch" group projects, they are not one.
 _HOME_PARENTS: frozenset[str] = frozenset({"home", "Users", "mnt", "media", "srv"})
 
 # Memoize grouped_project_cwds on a content fingerprint of the sessions list.
@@ -93,7 +93,7 @@ def grouped_project_cwds(sessions: Sequence[_HasCwd]) -> dict[str, str]:
 
     Container directories (see :func:`is_container_cwd`) are never roll-up
     targets. Without that guard a single ``cd ~ && claude`` session collapses
-    every project on the machine into one "ff235" bucket, because the home
+    every project on the machine into one "<user>" bucket, because the home
     directory is a proper ancestor of all of them.
 
     O(C²) in the number of distinct cwds; memoized on a content fingerprint so
