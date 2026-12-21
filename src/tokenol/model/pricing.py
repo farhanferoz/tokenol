@@ -1,17 +1,17 @@
 """Flat per-model pricing (USD per 1M tokens) and context windows.
 
-Rates from Anthropic docs (Fable 5 added 2026-06-10; Sonnet 5 added
-2026-07-13; cache_write_1h + Sonnet 4.5/Opus 4.5/Opus 4.1/Opus 4/Sonnet 4/
-Haiku 3 added 2026-07-17; Opus 5 + Fable 5.1 added 2026-09-04; Haiku 5.5
-added 2026-10-23). Every model prices flat at all context sizes except
-Haiku 5.5, which bills a request whose prompt is over 100,000 tokens at 5x
-on every rate (``long_prompt``). Prompt-cache writes bill at one of two rates
-depending on TTL: 1.25x input for a 5-minute cache (``cache_write``) or 2x
-input for a 1-hour cache (``cache_write_1h``). Cache-read is 0.1x input
-except on Fable 5.1 and Mythos 5.1 (0.025x) and Opus 5.5 and Sonnet 5.5
-(0.05x) — so a family fallback from an unpriced Fable 5.x to Fable 5
-overcharges cache reads 4x. Unknown models fall back to a sibling in their
-family via ModelRegistry.
+Rates from Anthropic docs (Fable 5 added 2026-06-10; Sonnet 5 added 2026-07-13;
+cache_write_1h + Sonnet 4.5/Opus 4.5/Opus 4.1/Opus 4/Sonnet 4/ Haiku 3 added
+2026-07-17; Opus 5 + Fable 5.1 added 2026-09-04; Haiku 5.5 added 2026-10-23;
+Fable 5.2, Opus 5.6 + Sonnet 5.6 added 2026-12-21). Every model prices flat at
+all context sizes except Haiku 5.5, which bills a request whose prompt is over
+100,000 tokens at 5x on every rate (``long_prompt``). Prompt-cache writes bill
+at one of two rates depending on TTL: 1.25x input for a 5-minute cache
+(``cache_write``) or 2x input for a 1-hour cache (``cache_write_1h``).
+Cache-read is 0.1x input except on Fable and Mythos 5.1 and 5.2 (0.025x) and
+Opus and Sonnet 5.5 and 5.6 (0.05x) — so a family fallback from an unpriced
+Fable 5.x to Fable 5 overcharges cache reads at least 4x. Unknown models fall
+back to a sibling in their family via ModelRegistry.
 
 A model whose price changed keeps the rates it billed at before the change
 (``earlier``), so history is priced as it was billed rather than at today's
@@ -56,6 +56,18 @@ class ModelEntry(_ModelEntryBase, total=False):
 
 
 CLAUDE_MODELS: dict[str, ModelEntry] = {
+    # Fable 5.2 (top tier, above Opus): cheaper than Fable 5.1 on every rate, cache
+    # reads at 0.025x input ($0.20/MTok).
+    # Verified 2026-12-21 against platform.claude.com/docs/en/about-claude/pricing
+    "claude-fable-5-2": {
+        "family": "fable",
+        "context": 1_000_000,
+        "input": 8.00,
+        "output": 40.00,
+        "cache_write": 10.00,
+        "cache_write_1h": 16.00,
+        "cache_read": 0.20,
+    },
     # Fable 5.1 (top tier, above Opus). Identical to Fable 5 except cache
     # reads bill at 0.025x input ($0.25/MTok) instead of the usual 0.1x.
     "claude-fable-5-1": {
@@ -76,6 +88,17 @@ CLAUDE_MODELS: dict[str, ModelEntry] = {
         "cache_write": 12.50,
         "cache_write_1h": 20.00,
         "cache_read": 1.00,
+    },
+    # Opus 5.6 — same rates as Opus 5.5.
+    # Verified 2026-12-21 against platform.claude.com/docs/en/about-claude/pricing
+    "claude-opus-5-6": {
+        "family": "opus",
+        "context": 1_000_000,
+        "input": 4.00,
+        "output": 20.00,
+        "cache_write": 5.00,
+        "cache_write_1h": 8.00,
+        "cache_read": 0.20,
     },
     # Opus 5.5 — cheaper than Opus 5 on every rate, and reads cache at 0.05x
     # input ($0.20/MTok) rather than the usual 0.1x.
@@ -183,6 +206,17 @@ CLAUDE_MODELS: dict[str, ModelEntry] = {
         "cache_write": 18.75,
         "cache_write_1h": 30.00,
         "cache_read": 1.50,
+    },
+    # Sonnet 5.6 — same rates as Sonnet 5.5 has now.
+    # Verified 2026-12-21 against platform.claude.com/docs/en/about-claude/pricing
+    "claude-sonnet-5-6": {
+        "family": "sonnet",
+        "context": 1_000_000,
+        "input": 2.00,
+        "output": 10.00,
+        "cache_write": 2.50,
+        "cache_write_1h": 4.00,
+        "cache_read": 0.10,
     },
     # Sonnet 5.5. Reads cache at 0.05x input ($0.10/MTok) since 2026-10-07; before
     # that it read at 0.1x ($0.20/MTok), with every other rate the same. Verified

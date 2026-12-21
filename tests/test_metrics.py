@@ -626,6 +626,34 @@ def test_turns_built_from_logs_are_priced_on_their_own_day(tmp_path: Path):
         assert split == pytest.approx(t.cost_usd)
 
 
+@pytest.mark.parametrize(
+    ("model", "rates"),
+    [
+        # input, output, 5m cache write, 1h cache write, cache read ($/MTok).
+        # Verified 2026-12-21 against platform.claude.com/docs/en/about-claude/pricing.
+        ("claude-fable-5-2", (8.00, 40.00, 10.00, 16.00, 0.20)),
+        ("claude-opus-5-6", (4.00, 20.00, 5.00, 8.00, 0.20)),
+        ("claude-sonnet-5-6", (2.00, 10.00, 2.50, 4.00, 0.10)),
+    ],
+)
+def test_december_2026_models_bill_at_their_own_rates(model, rates):
+    """Without an entry each resolved to an older, dearer sibling: Fable 5.2 cache
+    reads were priced 5x too high and every figure was tagged as an estimate."""
+    rate_in, rate_out, rate_5m, rate_1h, rate_read = rates
+    usage = Usage(
+        input_tokens=1000,
+        output_tokens=200,
+        cache_read_input_tokens=50_000,
+        cache_creation_input_tokens=700,
+        cache_creation_1h_input_tokens=300,
+    )
+    expected = (1000 * rate_in + 200 * rate_out + 400 * rate_5m + 300 * rate_1h + 50_000 * rate_read) / _M
+    for raw in (model, f"{model}[1m]"):
+        tc = cost_for_turn(raw, usage)
+        assert tc.total_usd == pytest.approx(expected), raw
+        assert tc.assumptions == [], raw
+
+
 def test_fable_5_1_cache_read_is_quarter_of_fable_5():
     """Fable 5.1 reads cache at 0.025x input ($0.25/MTok), not the usual 0.1x
     ($1.00/MTok). Falling back to the Fable 5 entry overcharges reads 4x."""
