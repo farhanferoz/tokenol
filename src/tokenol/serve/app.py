@@ -22,7 +22,7 @@ from tokenol.enums import AttributionMode
 from tokenol.metrics.context import cache_hit_rate, cost_share
 from tokenol.metrics.thresholds import DEFAULTS
 from tokenol.persistence.store import default_path as default_store_path
-from tokenol.serve.prefs import Preferences, default_path
+from tokenol.serve.prefs import Preferences, default_path, is_limit
 
 if TYPE_CHECKING:
     from tokenol.persistence.flusher import FlushQueue
@@ -512,7 +512,7 @@ def create_app(
                 if unknown_thresh:
                     raise HTTPException(status_code=400, detail=f"Unknown threshold keys: {sorted(unknown_thresh)}")
                 for k, v in t.items():
-                    if not isinstance(v, (int, float)) or isinstance(v, bool):
+                    if not is_limit(v):
                         raise HTTPException(status_code=400, detail=f"Threshold {k!r} must be numeric")
                 prefs.thresholds.update(t)
             request.app.state.usage.rollups.set_thresholds(prefs.thresholds)

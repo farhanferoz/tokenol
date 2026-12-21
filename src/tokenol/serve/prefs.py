@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 import os
 import tempfile
 from dataclasses import asdict, dataclass, field
@@ -19,6 +20,11 @@ def default_path() -> Path:
     """Return $XDG_CONFIG_HOME/tokenol/prefs.json (fallback ~/.config/...)."""
     xdg = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
     return Path(xdg) / "tokenol" / "prefs.json"
+
+
+def is_limit(value: object) -> bool:
+    """True for a value a threshold can hold: a finite number (JSON also allows NaN, text and null)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 @dataclass
@@ -43,7 +49,11 @@ class Preferences:
             if "hot_window_days" in data:
                 prefs.hot_window_days = int(data["hot_window_days"])
             if "thresholds" in data and isinstance(data["thresholds"], dict):
-                prefs.thresholds = {k: data["thresholds"].get(k, v) for k, v in DEFAULTS.items()}
+                saved = {k: v for k, v in data["thresholds"].items() if k in DEFAULTS}
+                unusable = sorted(k for k, v in saved.items() if not is_limit(v))
+                if unusable:
+                    log.warning("Thresholds in %s that are not numbers; using their defaults: %s", path, unusable)
+                prefs.thresholds.update((k, v) for k, v in saved.items() if k not in unusable)
             return prefs
         except Exception:
             log.warning("Malformed prefs at %s — using defaults", path)

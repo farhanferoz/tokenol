@@ -47,10 +47,13 @@ def test_to_dict_shape() -> None:
 def test_load_merges_new_defaults(tmp_path: Path) -> None:
     """Unknown threshold keys in saved file are ignored; missing defaults are filled in."""
     p = tmp_path / "prefs.json"
-    p.write_text('{"thresholds": {"hit_rate_good_pct": 99, "future_key": 123}}')
+    p.write_text('{"thresholds": {"hit_rate_good_pct": 99, "future_key": 123, '
+                 '"verdict_runaway_window_usd": "50", "cost_per_kw_red": null, "ctx_ratio_red": NaN}}')
     prefs = Preferences.load(p)
     assert prefs.thresholds["hit_rate_good_pct"] == 99
     assert "future_key" not in prefs.thresholds
+    for key in ("verdict_runaway_window_usd", "cost_per_kw_red", "ctx_ratio_red"):  # not numbers
+        assert prefs.thresholds[key] == DEFAULTS[key]
     # All DEFAULTS keys are present.
     for key in DEFAULTS:
         assert key in prefs.thresholds
