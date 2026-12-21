@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from tokenol.engine.context import UsageContext
 from tokenol.metrics.cost import cost_for_turn
 from tokenol.metrics.patterns import detect_patterns
 from tokenol.metrics.rollups import build_session_rollup
+from tokenol.metrics.thresholds import DEFAULTS
 from tokenol.metrics.verdicts import compute_verdict
 from tokenol.model.events import Session, Turn
 
@@ -171,12 +173,12 @@ def build_turn_detail(session: Session, turn_idx: int) -> dict | None:
     }
 
 
-def build_session_detail(session: Session) -> dict:
-    """Build the full session detail payload from a Session object."""
+def build_session_detail(session: Session, thresholds: Mapping[str, float] = DEFAULTS) -> dict:
+    """Build the full session detail payload from a Session object, its verdict judged by *thresholds*."""
     turns = session.turns
 
     sr = build_session_rollup(session)
-    verdict = compute_verdict(sr)
+    verdict = compute_verdict(sr, thresholds)
 
     first_ts = turns[0].timestamp.isoformat() if turns else None
     last_ts = turns[-1].timestamp.isoformat() if turns else None

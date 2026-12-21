@@ -117,7 +117,7 @@ Per-session verdict. First matching rule wins. Evaluated in this order:
 | `SIDECHAIN_HEAVY` | session is a sidechain AND `cost_usd > $5` |
 | `OK` | none of the above |
 
-**Thresholds are hardcoded in v0.1.** Configurable per-user in a future release.
+The limits shown are the defaults. Each is a `verdict_*` entry of the `thresholds` preference.
 
 **Failure modes:**
 - `RUNAWAY_WINDOW` uses a strict `>` (not `>=`), so exactly $50 is OK.

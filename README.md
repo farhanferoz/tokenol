@@ -196,10 +196,18 @@ Shape:
     "cost_per_kw_red": 0.40,
     "ctx_ratio_red": 400.0,
     "cache_reuse_good": 50.0,
-    "cache_reuse_red": 20.0
+    "cache_reuse_red": 20.0,
+    "verdict_runaway_window_usd": 50.0,
+    "verdict_context_creep_input_tokens": 500000,
+    "verdict_context_creep_growth": 2000.0,
+    "verdict_tool_error_min_uses": 10,
+    "verdict_tool_error_rate": 0.3,
+    "verdict_sidechain_heavy_usd": 5.0
   }
 }
 ```
+
+The `verdict_*` entries are the limits behind the [session verdicts](#what-it-detects). Set them in this file or with `POST /api/prefs`, for example `{"thresholds": {"verdict_runaway_window_usd": 100}}`; the dashboard applies a change at once, and `tokenol sessions` uses the same limits.
 
 `tick_seconds` (default 5) is how often the server stat-checks the JSONL files for changes (cheap). The full snapshot only rebuilds on a detected change or once per ~60 s heartbeat — so a long `tick_seconds` mainly reduces stat-syscall noise, not rebuild cost.
 
@@ -264,7 +272,7 @@ A skill's cost includes its sub-agent fan-out; nested skills (one skill triggeri
 
 ## What it detects
 
-For every session, `tokenol` computes a blow-up verdict against spec-defined thresholds:
+For every session, `tokenol` computes a blow-up verdict. The limits below are the defaults; the `verdict_*` [preferences](#preferences) change them:
 
 | Verdict (table label)         | Trigger                                                |
 | ----------------------------- | ------------------------------------------------------ |

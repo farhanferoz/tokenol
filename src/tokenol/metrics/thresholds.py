@@ -30,6 +30,13 @@ DEFAULTS: dict[str, float] = {
     "sidechain_explosion_cost_share": 0.4,
     "tool_error_storm_window": 10,
     "tool_error_storm_rate": 0.2,
+    # Session verdicts (metrics/verdicts.py): each limit must be exceeded, except the tool-use minimum
+    "verdict_runaway_window_usd": 50.0,  # cost of the dearest 5-hour window
+    "verdict_context_creep_input_tokens": 500_000,  # largest single-turn input ...
+    "verdict_context_creep_growth": 2_000.0,  # ... and tokens of growth per turn
+    "verdict_tool_error_min_uses": 10,  # tool uses before an error rate counts
+    "verdict_tool_error_rate": 0.3,
+    "verdict_sidechain_heavy_usd": 5.0,
 }
 
 

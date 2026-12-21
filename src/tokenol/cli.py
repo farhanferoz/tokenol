@@ -33,6 +33,7 @@ from tokenol.report.text import (
     print_projects,
     print_sessions,
 )
+from tokenol.serve.prefs import Preferences, default_path
 
 app = typer.Typer(
     name="tokenol",
@@ -252,11 +253,12 @@ def sessions(
     if strict and assumption_recorder.fired():
         raise typer.BadParameter("Assumptions fired and --strict is set.")
 
-    # Build rollups and compute verdicts
+    # Build rollups and compute verdicts, by the same limits as the dashboard
+    thresholds = Preferences.load(default_path()).thresholds
     rollups = []
     for session in session_list:
         sr = build_session_rollup(session)
-        sr.verdict = compute_verdict(sr)
+        sr.verdict = compute_verdict(sr, thresholds)
         rollups.append(sr)
 
     _sort_attrs = {

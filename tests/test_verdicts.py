@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 
 from tokenol.enums import BlowUpVerdict
 from tokenol.metrics.rollups import SessionRollup
+from tokenol.metrics.thresholds import DEFAULTS
 from tokenol.metrics.verdicts import compute_verdict
 
 _TS = datetime(2026, 4, 14, 10, 0, 0, tzinfo=timezone.utc)
@@ -94,3 +95,18 @@ def test_verdict_order_runaway_beats_context_creep():
         context_growth_rate_val=3000.0,
     )
     assert compute_verdict(sr) == BlowUpVerdict.RUNAWAY_WINDOW
+
+
+def test_verdict_limits_come_from_the_thresholds():
+    """Every limit is a setting: raising the one that fired clears the verdict."""
+    fired = {
+        "verdict_runaway_window_usd": dict(peak_window_cost=100.0),
+        "verdict_context_creep_input_tokens": dict(max_turn_input=600_000, context_growth_rate_val=3000.0),
+        "verdict_context_creep_growth": dict(max_turn_input=600_000, context_growth_rate_val=3000.0),
+        "verdict_tool_error_min_uses": dict(tool_use_count=20, tool_error_count=10),
+        "verdict_tool_error_rate": dict(tool_use_count=20, tool_error_count=10),
+        "verdict_sidechain_heavy_usd": dict(is_sidechain=True, cost_usd=10.0),
+    }
+    for key, session in fired.items():
+        assert compute_verdict(_base_rollup(**session)) != BlowUpVerdict.OK, key
+        assert compute_verdict(_base_rollup(**session), {**DEFAULTS, key: 1e9}) == BlowUpVerdict.OK, key
