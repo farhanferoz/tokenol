@@ -53,6 +53,11 @@ Issues = "https://github.com/farhanferoz/tokenol/issues"
 [tool.hatch.build.targets.wheel]
 packages = ["src/tokenol"]
 
+# An allowlist: by default the source package takes every file git does not ignore,
+# which published untracked local files.
+[tool.hatch.build.targets.sdist]
+only-include = ["src/tokenol", "tests", "docs", "CHANGELOG.md"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py310"

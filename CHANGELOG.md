@@ -15,6 +15,10 @@ All notable changes to tokenol are documented here. The format follows
   high, 2.5 times on cache reads) and Sonnet 5.6 as Sonnet 5 (twice the rate on cache reads). Each
   now has its own rates, verified against Anthropic's pricing page on 2026-12-21. Past usage is
   repriced automatically.
+- **The source package on PyPI held files that are not part of tokenol.** It picked up untracked
+  local files from the build folder, such as editor settings and working notes; none contained
+  credentials. It now includes only the code, tests, docs and changelog. The wheel, which
+  `pip install` uses, was not affected.
 
 ## 0.8.5 — 2026-11-01
 
