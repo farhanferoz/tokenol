@@ -106,3 +106,34 @@ async def test_unwritten_turns_are_reported_not_silently_dropped(caplog) -> None
     assert any("unwritten" in r.message or "unwritten" in r.getMessage() for r in caplog.records), (
         "shutdown dropped turns without saying so"
     )
+
+
+@pytest.mark.asyncio
+async def test_every_batch_carries_the_details_of_its_sessions(tmp_path) -> None:
+    """Details used to go with the first batch only; every later session was stored without its project."""
+    from dataclasses import replace
+
+    from tokenol.model.events import Session
+    from tokenol.persistence.store import HistoryStore
+
+    store = HistoryStore(tmp_path / "h.duckdb")
+    q = FlushQueue(store, count_threshold=10_000)
+    ids = ["s-0", "s-1", "s-2"]
+    try:
+        # Three turns each, taken four at a time: the sessions straddle the batches.
+        turns = [replace(t, session_id=ids[i // 3], is_sidechain=True) for i, t in enumerate(_turns(9))]
+        q.enqueue(turns, [Session(sid, f"/{sid}.jsonl", True, f"/proj/{sid}") for sid in ids])
+        while q.pending_count():
+            await q._drain_once(4)
+        stored = "SELECT session_id, source_file, cwd, is_sidechain, turn_count FROM sessions ORDER BY session_id"
+        assert store._con.execute(stored).fetchall() == [
+            (sid, f"/{sid}.jsonl", f"/proj/{sid}", True, 3) for sid in ids
+        ]
+
+        # Details with no turns to go with, as a repair sends them, are written too.
+        q.enqueue([], [Session("s-1", "/s-1.jsonl", True, "/moved")])
+        await q._drain_once(4)
+        assert store._con.execute("SELECT cwd FROM sessions WHERE session_id = 's-1'").fetchone() == ("/moved",)
+        assert not q._pending_sessions
+    finally:
+        store.close()

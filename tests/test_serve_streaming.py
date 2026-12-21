@@ -524,3 +524,145 @@ async def test_broadcaster_older_than_evicts_phantom_sessions(tmp_path, monkeypa
             await flush_queue.stop()
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["session", "project", "older_than", "all"])
+async def test_a_forget_covers_turns_on_their_way_to_the_store(kind: str, tmp_path, monkeypatch) -> None:
+    """Turns queued, or in the batch being written, when a forget arrives used to be stored after it.
+
+    The forget waits for that batch; ticks must go on meanwhile, so the wait may not hold their lock.
+    """
+    import threading
+    from datetime import datetime, timedelta, timezone
+
+    from tokenol.engine import UsageContext
+    from tokenol.engine.sessions import SessionInfo
+    from tokenol.model.events import Session, Turn, Usage
+    from tokenol.persistence import forget_handoff
+    from tokenol.persistence.flusher import FlushQueue
+    from tokenol.persistence.store import HistoryStore
+
+    monkeypatch.setenv("TOKENOL_HISTORY_DIR", str(tmp_path))
+    # Given with an offset, which the store's own comparison would drop: five hours later there.
+    cutoff = datetime(2026, 4, 1, tzinfo=timezone(timedelta(hours=5)))
+
+    def turn(key: str, sid: str, ts: datetime) -> Turn:
+        return Turn(dedup_key=key, timestamp=ts, session_id=sid, model="claude-sonnet-4-6", usage=Usage(10, 5, 0, 0),
+                    is_sidechain=False, stop_reason="end_turn", cost_usd=0.001)
+
+    old, new = ((cutoff + timedelta(hours=h)).astimezone(timezone.utc) for h in (-1, 1))
+    turns = [turn("kept", "kept", new), turn("in-flight", "gone", old), turn("queued", "gone", old)]
+    infos = [SessionInfo("gone", "/gone.jsonl", "/gone", False), SessionInfo("kept", "/kept.jsonl", "/kept", False)]
+    cache = ParseCache()
+    cache.usage = usage = UsageContext.open(None)
+    usage.engine.add_turns(turns, infos)
+    usage.index.add(infos)
+
+    store = HistoryStore(tmp_path / "h.duckdb")
+    writing, may_write = threading.Event(), threading.Event()
+    real_flush = store.flush
+
+    def held_flush(batch, sessions):
+        writing.set()
+        may_write.wait(timeout=10)
+        real_flush(batch, sessions)
+
+    store.flush = held_flush
+    queue = FlushQueue(store, count_threshold=1000, interval_seconds=60)
+    broadcaster = SnapshotBroadcaster(
+        parse_cache=cache, all_projects=False, get_reference_usd=lambda: 50.0, get_tick_seconds=lambda: 1,
+        get_thresholds=lambda: {}, history_store=store, flush_queue=queue,
+    )
+    value = {"session": "gone", "project": "/gone", "older_than": cutoff.isoformat(), "all": None}[kind]
+    try:
+        queue.enqueue(turns, [Session(i.session_id, i.source_file, False, i.cwd) for i in infos])
+        drain = asyncio.create_task(queue._drain_once(2))
+        assert await asyncio.to_thread(writing.wait, 5), "precondition: the first two turns are being written"
+
+        forget_handoff.submit_forget_request(
+            forget_handoff.ForgetRequest(kind=kind, value=value, submitted_at=datetime.now(tz=timezone.utc))
+        )
+        forget = asyncio.create_task(broadcaster.process_pending_forget())
+        await asyncio.sleep(0.2)
+        assert not forget.done(), "the forget did not wait for the batch being written"
+        assert cache.tick_lock.acquire(blocking=False), "the wait for the writer holds up every tick"
+        cache.tick_lock.release()
+
+        may_write.set()
+        await asyncio.gather(drain, forget)
+        await queue._drain_once()
+        kept = [] if kind == "all" else [("kept",)]
+        assert store._con.execute("SELECT dedup_key FROM turns").fetchall() == kept
+        assert store._con.execute("SELECT session_id FROM sessions").fetchall() == kept
+        assert usage.engine.known_keys(t.dedup_key for t in turns) == {key for (key,) in kept}
+        assert queue.all_written(), "the dropped turns are still counted, so read marks are never saved again"
+    finally:
+        may_write.set()
+        store.close()
+        usage.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["in time", "late", "failed", "late, another waiting"])
+async def test_a_stop_does_not_lose_a_forget_or_wait_long_for_it(outcome: str, tmp_path, monkeypatch) -> None:
+    """The request file is gone once a forget starts, so a stop must see it through or put it back.
+
+    The forget here waits for a long tick, holding the writer: the queue's own stop may not hang on that.
+    """
+    import threading
+    import time
+    from datetime import datetime, timezone
+
+    from tokenol.engine import UsageContext
+    from tokenol.engine.sessions import SessionInfo
+    from tokenol.model.events import Session, Turn, Usage
+    from tokenol.persistence import forget_handoff
+    from tokenol.persistence.flusher import FlushQueue
+    from tokenol.persistence.store import HistoryStore
+
+    ends_in_time = outcome in ("in time", "failed")
+    monkeypatch.setenv("TOKENOL_HISTORY_DIR", str(tmp_path))
+    monkeypatch.setattr("tokenol.serve.streaming.FORGET_STOP_TIMEOUT_S", 10.0 if ends_in_time else 0.1)
+    now = datetime.now(tz=timezone.utc)
+    turn = Turn(dedup_key="k", timestamp=now, session_id="s", model="claude-sonnet-4-6", usage=Usage(10, 5, 0, 0),
+                is_sidechain=False, stop_reason="end_turn")
+    cache = ParseCache()
+    cache.usage = usage = UsageContext.open(None)
+    usage.engine.add_turns([turn], [SessionInfo("s", "/s.jsonl", "/p", False)])
+    store = HistoryStore(tmp_path / "h.duckdb")
+    store.flush([turn], [Session("s", "/s.jsonl", False, "/p")])
+    queue = FlushQueue(store, count_threshold=1000, interval_seconds=60, stop_timeout_seconds=0.1)
+    queue.enqueue([turn], [])
+    broadcaster = SnapshotBroadcaster(
+        parse_cache=cache, all_projects=False, get_reference_usd=lambda: 50.0, get_tick_seconds=lambda: 1,
+        get_thresholds=lambda: {}, history_store=store, flush_queue=queue,
+    )
+    forget_handoff.submit_forget_request(forget_handoff.ForgetRequest(kind="session", value="s", submitted_at=now))
+    cache.tick_lock.acquire()  # a long tick
+    try:
+        producer = asyncio.create_task(broadcaster.process_pending_forget())
+        while not queue._write_lock.locked():
+            await asyncio.sleep(0.01)
+        applying = broadcaster._forgetting[0]
+        producer.cancel()  # what shutdown does to the task that took the request
+        if outcome == "failed":
+            monkeypatch.setattr(store, "forget", lambda **kwargs: 1 / 0)
+        if outcome == "late, another waiting":
+            forget_handoff.submit_forget_request(forget_handoff.ForgetRequest("session", "newer", now))
+        if ends_in_time:
+            threading.Timer(0.3, cache.tick_lock.release).start()
+        await broadcaster.shutdown()
+        if outcome == "in time":
+            assert store.is_empty(), "the store would have been closed before the forget reached it"
+        started = time.monotonic()
+        await queue.stop()
+        assert time.monotonic() - started < 5, "the queue's stop waited for the tick the forget is waiting for"
+        left = forget_handoff.take_forget_request()
+        assert (left and left.value) == {"in time": None, "late, another waiting": "newer"}.get(outcome, "s")
+    finally:
+        if not ends_in_time:
+            cache.tick_lock.release()
+        await asyncio.wait({applying})
+        store.close()
+        usage.close()

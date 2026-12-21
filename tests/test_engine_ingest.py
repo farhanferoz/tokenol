@@ -11,6 +11,7 @@ exactly the right rows for each of its four arguments.
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import threading
 import time
@@ -209,6 +210,10 @@ def test_engine_round_trip_known_keys_and_forget(mode: str, tmp_path: Path) -> N
             _assert_same(expected, actual)
     assert engine.known_keys(["msg_h:req_h"]) == {"msg_h:req_h"}
 
+    # Freed memory goes back to the system by itself: DuckDB 2 keeps it where malloc_trim cannot reach.
+    with engine.cursor() as cur:
+        assert cur.execute("SELECT current_setting('allocator_background_threads')").fetchone() == (True,)
+
     # forget: exactly one argument, and each one removes exactly its rows.
     with pytest.raises(ValueError):
         engine.forget()
@@ -308,11 +313,13 @@ def _small_turn(key: str, sid: str, usage: Usage | None = None) -> Turn:
                         stop_reason="end_turn")
 
 
-def test_a_store_with_no_turns_or_with_malformed_ones_still_opens(tmp_path: Path) -> None:
+def test_a_store_with_no_turns_or_with_malformed_ones_still_opens(tmp_path: Path, monkeypatch) -> None:
     """One bad stored row, or none at all, must not keep the server from starting or answering."""
     path = tmp_path / "h.duckdb"
     HistoryStore(path).close()
-    UsageEngine.open(path).close()
+    with monkeypatch.context() as musl:  # its loader answers to glibc's name, without glibc's functions
+        musl.setattr(ctypes, "CDLL", lambda name: object())
+        UsageEngine.open(path).close()
 
     store = HistoryStore(path)
     store.flush([_small_turn("bad", "s", Usage(2**31 - 1, 2**31 - 1, 2**31 - 1, 2**31 - 1, 0)), _small_turn("ok", "s")], [])

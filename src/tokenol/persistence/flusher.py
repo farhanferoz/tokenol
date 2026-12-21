@@ -14,7 +14,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -40,6 +41,9 @@ DEFAULT_STOP_TIMEOUT_SECONDS = 30.0
 # between batches, so the final batch is how far past it shutdown can run.
 # Smaller here trades a little throughput for a tighter exit.
 SHUTDOWN_BATCH = 500
+# How long a drain waits for a forget to let go of the queue before it hands control back. stop()
+# checks its deadline between drains, and the forget may itself be waiting for a long tick.
+WRITE_LOCK_WAIT_SECONDS = 1.0
 
 
 class FlushQueue:
@@ -59,6 +63,9 @@ class FlushQueue:
         self._max_batch = max_batch
         self._stop_timeout = stop_timeout_seconds
         self._lock = threading.Lock()
+        # Held from taking a batch off the queue until it is written or back on the queue.
+        # Taken before every other lock (the tick lock, `_lock`, the store's), never after one.
+        self._write_lock = threading.Lock()
         self._pending_turns: list[Turn] = []
         self._pending_sessions: dict[str, Session] = {}
         # Written-vs-enqueued accounting for the parse-marks sidecar.
@@ -109,6 +116,27 @@ class FlushQueue:
         """
         with self._lock:
             return self._written_turns == self._enqueued_turns
+
+    @contextmanager
+    def writes_paused(self) -> Iterator[None]:
+        """Wait for the batch being written, then hold off the next one until the block exits.
+
+        Inside, every turn is either in the store or still queued, never in between.
+        """
+        with self._write_lock:
+            yield
+
+    def discard(self, doomed: Callable[[Turn], bool]) -> int:
+        """Drop the queued turns *doomed* picks, so they are never written; return how many.
+
+        Call it inside ``writes_paused()``: a batch already taken off the queue is out of reach.
+        """
+        with self._lock:
+            kept = [t for t in self._pending_turns if not doomed(t)]
+            dropped = len(self._pending_turns) - len(kept)
+            self._pending_turns = kept
+            self._enqueued_turns -= dropped  # else all_written() would wait for them for ever
+        return dropped
 
     async def stop(self) -> None:
         """Stop the loop and drain what fits inside the stop timeout.
@@ -177,30 +205,44 @@ class FlushQueue:
 
     async def _drain_once(self, limit: int | None = None) -> None:
         """Flush at most *limit* turns (all of them when None)."""
-        with self._lock:
-            if limit is None or len(self._pending_turns) <= limit:
-                turns = self._pending_turns
-                self._pending_turns = []
-            else:
-                turns = self._pending_turns[:limit]
-                del self._pending_turns[:limit]
-            # Sessions ride with whichever batch goes first; flush() re-derives
-            # their aggregates from the rows actually present, so a session
-            # written before all its turns is corrected by a later batch.
-            sessions = list(self._pending_sessions.values())
-            self._pending_sessions = {}
-        if not turns and not sessions:
-            return
-        loop = asyncio.get_running_loop()
+        if await asyncio.get_running_loop().run_in_executor(None, self._write_batch, limit):
+            self.drained.set()
+
+    def _write_batch(self, limit: int | None) -> bool:
+        """Take a batch off the queue and write it; on failure put it back. True if it was written."""
+        if not self._write_lock.acquire(timeout=WRITE_LOCK_WAIT_SECONDS):
+            return False
         try:
-            await loop.run_in_executor(None, self._store.flush, turns, sessions)
-        except Exception:
-            log.exception("flush failed — re-queuing %d turns", len(turns))
             with self._lock:
-                self._pending_turns[:0] = turns
-                for s in sessions:
-                    self._pending_sessions.setdefault(s.session_id, s)
-            return
-        with self._lock:
-            self._written_turns += len(turns)
-        self.drained.set()
+                if limit is None or len(self._pending_turns) <= limit:
+                    turns = self._pending_turns
+                    self._pending_turns = []
+                else:
+                    turns = self._pending_turns[:limit]
+                    del self._pending_turns[:limit]
+                # A session's details go with every batch that holds turns of it, and stay queued
+                # until the last one: the store makes a session's row only once it has turns, and
+                # a batch without the details makes a row with no project. (They used to go with
+                # the first batch alone: 1,313 of 3,438 real sessions were stored without theirs.)
+                waiting = {t.session_id for t in self._pending_turns}
+                in_batch = {t.session_id for t in turns}
+                sessions = [
+                    s for sid, s in self._pending_sessions.items() if sid in in_batch or sid not in waiting
+                ]
+                self._pending_sessions = {sid: s for sid, s in self._pending_sessions.items() if sid in waiting}
+            if not turns and not sessions:
+                return False
+            try:
+                self._store.flush(turns, sessions)
+            except Exception:
+                log.exception("flush failed — re-queuing %d turns", len(turns))
+                with self._lock:
+                    self._pending_turns[:0] = turns
+                    for s in sessions:
+                        self._pending_sessions.setdefault(s.session_id, s)
+                return False
+            with self._lock:
+                self._written_turns += len(turns)
+            return True
+        finally:
+            self._write_lock.release()

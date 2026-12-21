@@ -104,15 +104,61 @@ async def test_prefs_post_unknown_key(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_prefs_post_bad_type(tmp_path: Path) -> None:
-    """POST /api/prefs with bad type → 400."""
+    """POST /api/prefs with a value of the wrong type, or a number nothing can work with → 400."""
     from httpx import ASGITransport, AsyncClient
 
+    huge = "1" + "0" * 400  # an integer no float can hold
+    bodies = ['{"tick_seconds": "not_a_number"}', f'{{"tick_seconds": {huge}}}', '{"reference_usd": NaN}',
+              f'{{"reference_usd": {huge}}}', f'{{"thresholds": {{"hit_rate_good_pct": {huge}}}}}',
+              f'{{"tick_seconds": {huge * 12}}}', "[]", "not json"]  # 4,812 digits: more than Python reads
     with _mock_dirs(tmp_path):
         app = create_app(ServerConfig(), prefs_path=tmp_path / "prefs.json")
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.post("/api/prefs", json={"tick_seconds": "not_a_number"})
+            statuses = [(await client.post("/api/prefs", content=body)).status_code for body in bodies]
 
-    assert resp.status_code == 400
+    assert statuses == [400] * len(bodies)
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_leaves_much_memory_behind_is_followed_by_a_trim(tmp_path: Path, monkeypatch) -> None:
+    """Pages over all of history each left up to 600 MB of freed heap until the next snapshot build."""
+    from httpx import ASGITransport, AsyncClient
+
+    from tokenol.engine import engine as engine_module
+
+    megabyte = 1024 * 1024
+    resident = {"bytes": 400 * megabyte}
+    trims: list[int] = []
+
+    def trim() -> tuple[int, int]:
+        trims.append(resident["bytes"] // megabyte)
+        resident["bytes"] = 440 * megabyte  # real growth, more than the allowance
+        return 0, resident["bytes"]
+
+    monkeypatch.setattr(engine_module, "_rss_bytes", lambda: resident["bytes"])
+    monkeypatch.setattr(engine_module, "release_free_memory", trim)
+    fixed: list[str] = []
+    monkeypatch.setattr(engine_module, "_fix_glibc_thresholds", lambda: fixed.append("before DuckDB allocates"))
+    with _mock_dirs(tmp_path):
+        app = create_app(ServerConfig(), prefs_path=tmp_path / "prefs.json")
+        queries = app.state.usage.queries
+        real_totals = queries.totals
+
+        def totals_leaving(growth: int):
+            def totals(turn_filter):
+                resident["bytes"] += growth * megabyte
+                return real_totals(turn_filter)
+            return totals
+
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            await client.get("/api/breakdown/summary?range=all")  # runs the first tick
+            trims.clear()
+            for growth in (500, 1, 500):
+                monkeypatch.setattr(queries, "totals", totals_leaving(growth))
+                assert (await client.get("/api/breakdown/summary?range=all")).status_code == 200
+
+    assert trims == [900, 941], "a trim after each heavy request, none after the light one"
+    assert fixed, "without fixed thresholds glibc keeps memory where no trim reaches"
 
 
 @pytest.mark.asyncio

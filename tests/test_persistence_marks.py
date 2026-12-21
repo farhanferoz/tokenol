@@ -188,6 +188,44 @@ async def test_a_restart_skips_files_whose_marks_are_persisted(persist_setup, mo
 
 
 @pytest.mark.asyncio
+async def test_a_session_stored_without_its_project_gets_it_from_its_transcript(persist_setup, monkeypatch) -> None:
+    """0.9.0 and earlier stored a third of a real history that way. Only the details may come back with it:
+    a turn the transcript has and the store lacks may have been forgotten on purpose."""
+    store, queue, src = persist_setup
+    monkeypatch.setattr(_state_mod, "_MARKS_SAVE_INTERVAL_SECONDS", 0.0)
+    src.write_text(src.read_text().replace('"isSidechain"', '"cwd":"/proj/one","isSidechain"'))
+    other = src.with_name("sess-other.jsonl")
+    other.write_text(src.read_text().replace("sess-001", "sess-other").replace("msg-", "other-"))
+    first = ParseCache()
+    build_snapshot_full(first, history_store=store, flush_queue=queue)
+    await queue._drain_once()
+    build_snapshot_full(first, history_store=store, flush_queue=queue)  # saves marks
+    details = "SELECT cwd, source_file FROM sessions WHERE session_id = 'sess-001'"
+    whole = store._con.execute(details).fetchone()
+    assert all(whole), "precondition: stored with its project"
+    forgotten = store._con.execute("SELECT min(dedup_key) FROM turns WHERE session_id = 'sess-001'").fetchone()
+    store._con.execute("DELETE FROM turns WHERE dedup_key = ?", forgotten)
+    turns = _stored_keys(store)
+    store._con.execute("UPDATE sessions SET cwd = NULL, source_file = NULL WHERE session_id = 'sess-001'")
+
+    parsed: list[Path] = []
+    real = _state_mod.parse_file
+    monkeypatch.setattr(_state_mod, "parse_file", lambda path: parsed.append(path) or real(path))
+    usage, store, queue = _restart(store)
+    second = ParseCache()
+    second.usage = usage
+    build_snapshot_full(second, history_store=store, flush_queue=queue)
+    await queue._drain_once()
+
+    assert parsed == [src], "only the transcript of the incomplete session is read again"
+    assert usage.index.project_cwd("sess-001") == whole[0]
+    assert store._con.execute(details).fetchone() == whole
+    assert _stored_keys(store) == turns, "the repair brought a forgotten turn back"
+    assert usage.engine.known_keys(forgotten) == set()
+    store.close()
+
+
+@pytest.mark.asyncio
 async def test_save_cadence_is_bounded(persist_setup, monkeypatch) -> None:
     """First eligible tick saves; a change inside the interval waits its turn.
 
@@ -261,7 +299,11 @@ async def test_forget_all_clears_the_marks(tmp_path, monkeypatch) -> None:
 
     from httpx import ASGITransport, AsyncClient
 
-    from tokenol.persistence.forget_handoff import ForgetRequest, submit_forget_request
+    from tokenol.persistence.forget_handoff import (
+        ForgetRequest,
+        request_path,
+        submit_forget_request,
+    )
     from tokenol.persistence.marks import marks_path, save_marks
     from tokenol.serve.app import ServerConfig, create_app
 
@@ -283,6 +325,12 @@ async def test_forget_all_clears_the_marks(tmp_path, monkeypatch) -> None:
 
     assert app.state.parse_cache._last_mtime_ns_by_path == {}
     assert not marks_path().exists(), "forget-all left marks that would skip every file on the next start"
+
+    # A request the last stop put back is applied as the server starts, with no dashboard open and
+    # before any file is read: applied later, it would also take what was logged since.
+    submit_forget_request(ForgetRequest(kind="all", value=None, submitted_at=datetime.now(tz=timezone.utc)))
+    async with app.router.lifespan_context(app):
+        assert not request_path().exists()
 
 
 @pytest.mark.asyncio

@@ -30,6 +30,12 @@ class SessionInfo:
     cwd: str | None
     is_sidechain: bool
 
+    @property
+    def complete(self) -> bool:
+        """False for a session known by its turns alone, as 0.9.0 and earlier could store one: its
+        project is then unknown until its transcript is read again."""
+        return bool(self.source_file)
+
 
 # Root-level directories whose immediate children are user/mount homes, not
 # projects: "/home/<user>" and "/mnt/scratch" group projects, they are not one.

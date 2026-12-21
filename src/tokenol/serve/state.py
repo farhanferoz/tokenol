@@ -737,6 +737,56 @@ def _accepted_by_engine(usage: UsageContext, deltas: list[_FileDelta]) -> list[_
     return _accepted_by_engine(usage, deltas[:half]) + _accepted_by_engine(usage, deltas[half:])
 
 
+def _session_record(info: SessionInfo) -> Session:
+    """*info* as the turnless ``Session`` the store takes a session's details from."""
+    return Session(
+        session_id=info.session_id,
+        source_file=info.source_file,
+        is_sidechain=info.is_sidechain,
+        cwd=info.cwd,
+        turns=[],
+    )
+
+
+def _details_from_transcript(path: Path) -> SessionInfo | None:
+    """The details of the session *path* is named after, from its first lines; None if it has no line of it."""
+    found: SessionInfo | None = None
+    for event in parse_file(path):
+        if event.session_id == path.stem:
+            found = SessionInfo(event.session_id, event.source_file, event.cwd, event.is_sidechain)
+            if event.cwd:
+                break
+    return found
+
+
+def _complete_sessions(usage: UsageContext, paths: Iterable[Path], flush_queue: FlushQueue | None) -> None:
+    """Give each session that was stored by its id alone the details its transcript still has.
+
+    Up to 0.9.0 the writer dropped the details of every session after the first batch of a
+    backlog: on a real store 1,313 of 3,438 sessions, 44 % of the cost, had no project. Only the
+    details are taken, never a turn: one the history lacks may have been forgotten on purpose.
+    """
+    incomplete = {info.session_id for info in usage.index.all() if not info.complete}
+    found: dict[str, SessionInfo] = {}
+    for path in paths:
+        if path.stem in incomplete and path.stem not in found:
+            try:
+                info = _details_from_transcript(path)
+            except Exception as exc:  # unreadable, or a line of a shape never seen: it stays as it is
+                log.warning("could not read the details of a session from %s (%r)", path, exc)
+                continue
+            if info is not None:
+                found[info.session_id] = info
+    if not found:
+        return
+    usage.engine.add_turns([], found.values())
+    usage.index.add(found.values())
+    usage.rollups.invalidate(found)
+    if flush_queue is not None:
+        flush_queue.enqueue([], [_session_record(info) for info in found.values()])
+    log.info("read the missing project of %d stored session(s) from their transcripts", len(found))
+
+
 def _ingest_tick(
     parse_cache: ParseCache,
     paths: list[Path],
@@ -780,6 +830,7 @@ def _ingest_tick(
         # first save by a whole interval there. An explicit None cannot.
         parse_cache._marks_saved_at = None
         parse_cache._fired = Counter()
+        _complete_sessions(usage, paths, flush_queue)
         parse_cache._tick_initialized = True
 
     # Persist the marks at the START of a tick, before this tick enqueues
@@ -860,20 +911,8 @@ def _ingest_tick(
 
     # Queue this tick's deltas for background flush, as one batch.
     if flush_queue is not None and tick_turns:
-        sessions_to_flush = []
-        for sid in dict.fromkeys(t.session_id for t in tick_turns):
-            info = usage.index.get(sid)
-            if info is not None:
-                sessions_to_flush.append(
-                    Session(
-                        session_id=sid,
-                        source_file=info.source_file,
-                        is_sidechain=info.is_sidechain,
-                        cwd=info.cwd,
-                        turns=[],
-                    )
-                )
-        flush_queue.enqueue(tick_turns, sessions_to_flush)
+        infos = (usage.index.get(sid) for sid in dict.fromkeys(t.session_id for t in tick_turns))
+        flush_queue.enqueue(tick_turns, [_session_record(info) for info in infos if info is not None])
 
     for d in accepted:
         parse_cache._last_mtime_ns_by_path[d.path] = d.mtime_ns

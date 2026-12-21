@@ -4,6 +4,27 @@ All notable changes to tokenol are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- **Sessions no longer lose their project when `--persist` writes a long backlog.** The details of
+  every session after the first 5,000 turns of a backlog were dropped, so after a restart its cost
+  counted under "(unknown)" (on a real store 1,313 of 3,438 sessions, 44 % of the all-time cost). The
+  first start of this version reads the missing details from the transcripts that still exist (2 %
+  left on that store); no turn is added or changed.
+- **A forget now covers turns still waiting to be written.** Turns queued for the store when
+  `tokenol forget` arrived were written after it. A forget also no longer holds up the dashboard while
+  it waits for the writer, and one interrupted by a stop is applied at the next `--persist` start.
+- **`tokenol serve` gives memory back after heavy pages.** On a laptop with `--persist` and 1.01
+  million turns, opening every "All" page twice left 1,784 MB resident and a peak of 1,808 MB; now
+  608 MB and 1,109 MB, with the pages as fast as before.
+- **Start-up needs far less memory with DuckDB 2.** The same history peaked at 3,595 MB while
+  loading, now 1,299 MB.
+- **An impossible number in the preferences no longer breaks them.** NaN, a number too large to
+  work with, or a body that is not a JSON object is refused with a 400, and in the saved file such a
+  value falls back to its default alone instead of resetting every preference.
+
 ## 0.9.0 — 2026-12-21
 
 ### Changed

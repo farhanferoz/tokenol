@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -39,8 +40,8 @@ class _SlowStore:
 
 
 def _turns(n: int):
-    """Opaque placeholders — the flusher only ever counts and hands them on."""
-    return [object() for _ in range(n)]
+    """Stand-ins: all the flusher reads of a turn is its session."""
+    return [SimpleNamespace(session_id="s") for _ in range(n)]
 
 
 @pytest.mark.asyncio

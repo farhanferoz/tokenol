@@ -14,15 +14,24 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.responses import StreamingResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from tokenol.engine.context import UsageContext
+from tokenol.engine.engine import HeapTrimmer
 from tokenol.engine.filters import UNKNOWN_LABEL, GroupKey, InterruptedPolicy, TurnFilter
 from tokenol.engine.queries import ComponentCosts
 from tokenol.enums import AttributionMode
 from tokenol.metrics.context import cache_hit_rate, cost_share
 from tokenol.metrics.thresholds import DEFAULTS
 from tokenol.persistence.store import default_path as default_store_path
-from tokenol.serve.prefs import Preferences, default_path, is_limit
+from tokenol.serve.prefs import (
+    MAX_HOT_WINDOW_DAYS,
+    MAX_TICK_SECONDS,
+    USABLE,
+    Preferences,
+    default_path,
+    is_limit,
+)
 
 if TYPE_CHECKING:
     from tokenol.persistence.flusher import FlushQueue
@@ -72,10 +81,25 @@ def _is_compare_form(param: str) -> bool:
     return param == "compare" or "," in param
 
 
-STATIC_DIR = Path(__file__).parent / "static"
+class TrimAfterRequest:
+    """ASGI middleware: once a response is sent, return the memory the request left behind.
 
-# Upper bound on the hot_window_days preference (ten years).
-_MAX_HOT_WINDOW_DAYS = 3650
+    Plain ASGI, because Starlette's ``BaseHTTPMiddleware`` wraps the body of ``/api/stream``.
+    """
+
+    def __init__(self, app: ASGIApp, trimmer: HeapTrimmer) -> None:
+        self._app = app
+        self._trimmer = trimmer
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await self._app(scope, receive, send)
+        finally:
+            if scope["type"] == "http":
+                await asyncio.get_running_loop().run_in_executor(None, self._trimmer.trim_if_grown)
+
+
+STATIC_DIR = Path(__file__).parent / "static"
 
 
 def _open_readonly_usage(store_path: Path) -> UsageContext:
@@ -219,6 +243,8 @@ def create_app(
             assert flush_queue is not None
             write_pidfile_fn()
             await flush_queue.start()
+            # One the last stop put back: applied before anything new is read, or it would take that too.
+            await broadcaster.process_pending_forget()
         try:
             yield
         finally:
@@ -237,6 +263,7 @@ def create_app(
             usage.close()
 
     app = FastAPI(title="tokenol", lifespan=lifespan)
+    app.add_middleware(TrimAfterRequest, trimmer=HeapTrimmer())
     app.state.config = config
     app.state.prefs = prefs
     app.state.prefs_path = _prefs_path
@@ -474,7 +501,12 @@ def create_app(
     @app.post("/api/prefs")
     async def api_prefs_post(request: Request):
         prefs: Preferences = request.app.state.prefs
-        body = await request.json()
+        try:
+            body = await request.json()
+        except ValueError:  # not JSON, or a number of more digits than Python reads
+            body = None
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="the body must be a JSON object")
 
         unknown = set(body.keys()) - _KNOWN_PREFS_KEYS
         if unknown:
@@ -482,22 +514,24 @@ def create_app(
 
         if "tick_seconds" in body:
             v = body["tick_seconds"]
-            if not isinstance(v, int) or isinstance(v, bool) or v <= 0:
-                raise HTTPException(status_code=400, detail="tick_seconds must be a positive integer")
+            if not USABLE["tick_seconds"](v):
+                raise HTTPException(
+                    status_code=400, detail=f"tick_seconds must be an integer between 1 and {MAX_TICK_SECONDS}"
+                )
             prefs.tick_seconds = v
 
         if "reference_usd" in body:
             v = body["reference_usd"]
-            if not isinstance(v, (int, float)) or isinstance(v, bool) or v <= 0:
+            if not USABLE["reference_usd"](v):
                 raise HTTPException(status_code=400, detail="reference_usd must be a positive number")
             prefs.reference_usd = float(v)
 
         if "hot_window_days" in body:
             v = body["hot_window_days"]
-            if not isinstance(v, int) or isinstance(v, bool) or not (1 <= v <= _MAX_HOT_WINDOW_DAYS):
+            if not USABLE["hot_window_days"](v):
                 raise HTTPException(
                     status_code=400,
-                    detail=f"hot_window_days must be an integer between 1 and {_MAX_HOT_WINDOW_DAYS} (takes effect on next startup)",
+                    detail=f"hot_window_days must be an integer between 1 and {MAX_HOT_WINDOW_DAYS} (takes effect on next startup)",
                 )
             prefs.hot_window_days = v
 

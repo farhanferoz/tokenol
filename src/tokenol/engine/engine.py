@@ -71,6 +71,14 @@ log = logging.getLogger(__name__)
 _STORE_ALIAS = "tokenol_store"
 _PROC_STATM = Path("/proc/self/statm")
 _BYTES_PER_MB = 1024 * 1024
+# Parameter numbers from glibc's malloc.h.
+_M_TRIM_THRESHOLD = -1
+_M_MMAP_THRESHOLD = -3
+_TRIM_THRESHOLD_BYTES = 128 * 1024  # glibc's own starting value
+_MMAP_THRESHOLD_BYTES = 32 * _BYTES_PER_MB  # the most glibc accepts, on 64-bit systems
+# Growth that makes a trim worth its cost: below what one page over all of history leaves
+# behind (60-600 MB measured), above the few MB of an ordinary request.
+TRIM_GROWTH_BYTES = 32 * _BYTES_PER_MB
 # Sessions per batched read; bounds the inlined id list in the SQL text.
 SESSION_CHUNK = 500
 
@@ -89,6 +97,45 @@ def _rss_bytes() -> int | None:
         return None
 
 
+def _glibc() -> ctypes.CDLL | None:
+    """The C library, or None where it is not glibc (macOS, Windows, and musl, which answers to the name)."""
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+    except OSError:
+        return None
+    return libc if hasattr(libc, "malloc_trim") and hasattr(libc, "mallopt") else None
+
+
+def _fix_glibc_thresholds() -> None:
+    """Keep glibc from holding on to ever more freed memory at the end of each thread's heap.
+
+    Left alone, glibc raises both thresholds as large blocks are freed, up to 64 MB kept per
+    thread heap, and ``malloc_trim`` does not reach there. On the real store on 22 cores
+    (DuckDB 1.5.2) every page over all of history left 600-680 MB resident, of which under
+    200 MB in use; with the thresholds fixed, 435 MB, and the pages took as long as before.
+    The large-block threshold goes to its ceiling, where glibc takes it by itself: at the
+    default of 128 KB every query buffer became a system call, and pages took 14 % longer.
+    """
+    libc = _glibc()
+    if libc is not None:
+        libc.mallopt(_M_MMAP_THRESHOLD, _MMAP_THRESHOLD_BYTES)
+        libc.mallopt(_M_TRIM_THRESHOLD, _TRIM_THRESHOLD_BYTES)
+
+
+def _return_memory_in_background(con: duckdb.DuckDBPyConnection) -> None:
+    """Have DuckDB's own allocator give freed memory back by itself.
+
+    ``release_free_memory`` reaches glibc's heap only. DuckDB 2.0.1 keeps its freed memory in
+    its own allocator: after one tools query on the real store 991 MB stayed resident, trim or
+    no trim, against 272 MB three seconds later with this on. One switch for the process:
+    closing any other DuckDB database turns it off again.
+    """
+    try:
+        con.execute("SET allocator_background_threads = true")
+    except duckdb.Error as exc:  # a build without that allocator: memory use only, never a failed start
+        log.debug("DuckDB's background memory return is not available: %s", exc)
+
+
 def _page_size() -> int:
     return os.sysconf("SC_PAGE_SIZE")
 
@@ -99,12 +146,40 @@ def release_free_memory() -> tuple[int | None, int | None]:
     A no-op where glibc has no ``malloc_trim`` (macOS, musl, Windows).
     """
     before = _rss_bytes()
-    try:
-        trim = ctypes.CDLL("libc.so.6").malloc_trim
-    except (OSError, AttributeError):
+    libc = _glibc()
+    if libc is None:
         return before, before
-    trim(0)
+    libc.malloc_trim(0)
     return before, _rss_bytes()
+
+
+class HeapTrimmer:
+    """Returns freed heap after work that grew the process, and leaves small work alone.
+
+    A page over all of history leaves up to 600 MB of freed heap behind (tools, 1.01 M turns,
+    DuckDB 1.5.2), and page after page adds up: 388 -> 1,362 MB over 18 of them, 485 MB with a
+    trim after each. A trim costs 2-47 ms, so it is made only once there is something to return.
+    """
+
+    def __init__(self, growth_bytes: int = TRIM_GROWTH_BYTES) -> None:
+        self._growth_bytes = growth_bytes
+        self._settled = _rss_bytes()  # resident size when last known to hold no freed heap
+        self._trimming = threading.Lock()
+
+    def trim_if_grown(self) -> bool:
+        """Trim if the process has grown by more than the allowance since it last settled."""
+        rss = _rss_bytes()
+        if rss is None or self._settled is None:  # no /proc: nothing to decide by
+            return False
+        # A snapshot build trims by itself, so the size can also fall between two calls.
+        self._settled = min(self._settled, rss)
+        if rss - self._settled <= self._growth_bytes or not self._trimming.acquire(blocking=False):
+            return False
+        try:
+            _, self._settled = release_free_memory()
+        finally:
+            self._trimming.release()
+        return True
 
 
 def _mb(value: int | None) -> str:
@@ -144,7 +219,9 @@ class UsageEngine:
         Raises StoreLockedError when another process holds the file's lock.
         """
         started = time.monotonic()
+        _fix_glibc_thresholds()
         con = duckdb.connect()
+        _return_memory_in_background(con)
         try:
             if store_path is not None and store_path.exists():
                 try:

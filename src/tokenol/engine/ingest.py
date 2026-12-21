@@ -181,6 +181,9 @@ class TurnTableWriter:
         return rows
 
     def _add_names(self, cur, relation: str) -> None:
+        # json_keys, not a join to json_each: the same names, but the join holds every document
+        # at once. On the real store (1.01 M turns) the scan peaked at 3.2 GB on DuckDB 2.0.1 and
+        # 950 MB on 1.5.2 with the join, at 285 and 230 MB without.
         tool, skill, stop = NameKind.TOOL.value, NameKind.SKILL.value, NameKind.STOP_REASON.value
         cur.execute(
             f"""INSERT INTO {NAMES_TABLE}
@@ -188,12 +191,9 @@ class TurnTableWriter:
                     + row_number() OVER (ORDER BY kind, name) - 1, name, kind
             FROM (
                 SELECT DISTINCT name, kind FROM (
-                    SELECT je.key AS name, '{tool}' AS kind
-                        FROM {relation} s CROSS JOIN json_each(s.tool_names) AS je
-                    UNION ALL SELECT je.key, '{tool}'
-                        FROM {relation} s CROSS JOIN json_each(s.tool_costs) AS je
-                    UNION ALL SELECT je.key, '{skill}'
-                        FROM {relation} s CROSS JOIN json_each(s.skill_names) AS je
+                    SELECT unnest(json_keys(s.tool_names)) AS name, '{tool}' AS kind FROM {relation} s
+                    UNION ALL SELECT unnest(json_keys(s.tool_costs)), '{tool}' FROM {relation} s
+                    UNION ALL SELECT unnest(json_keys(s.skill_names)), '{skill}' FROM {relation} s
                     UNION ALL SELECT s.attribution_skill, '{skill}'
                         FROM {relation} s WHERE s.attribution_skill IS NOT NULL
                     UNION ALL SELECT s.stop_reason, '{stop}'

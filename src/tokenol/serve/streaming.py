@@ -23,10 +23,13 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from tokenol.model.events import Turn
     from tokenol.persistence.flusher import FlushQueue
+    from tokenol.persistence.forget_handoff import ForgetRequest
     from tokenol.persistence.store import HistoryStore
 
 from tokenol.engine.context import UsageContext
+from tokenol.engine.ingest import naive_utc
 from tokenol.persistence.marks import clear_marks
 from tokenol.serve.state import (
     ParseCache,
@@ -44,6 +47,9 @@ SUBSCRIBER_QUEUE_MAXSIZE = 2
 # when no JSONL files change, so we force a rebuild at this cadence regardless of
 # the file-mtime gate. Keeps idle CPU near zero between heartbeats.
 DEFAULT_HEARTBEAT_S = 60.0
+# How long shutdown waits for a forget under way. One batch of the writer takes a few seconds; a
+# forget that is still waiting after this is handed to the next start instead.
+FORGET_STOP_TIMEOUT_S = 10.0
 
 
 def _shallow_diff(prev: dict, curr: dict) -> dict:
@@ -64,10 +70,33 @@ def _forget_from_engine(usage: UsageContext, forget_args: dict) -> None:
     usage.rollups.clear()
 
 
-def _apply_forget(cache: ParseCache, store: HistoryStore, forget_args: dict) -> None:
-    """Forget from the store, the engine and, for everything, the read marks, with no tick in between."""
-    with cache.tick_lock:
+def _forgets_turn(usage: UsageContext | None, forget_args: dict) -> Callable[[Turn], bool]:
+    """Which turns *forget_args* covers, by the rule the store and the engine apply to their rows."""
+    if forget_args.get("all"):
+        return lambda turn: True
+    if "older_than" in forget_args:
+        cutoff = naive_utc(forget_args["older_than"])
+        return lambda turn: naive_utc(turn.timestamp) < cutoff
+    if "cwd" in forget_args:
+        infos = usage.index.all() if usage is not None else []
+        session_ids = {info.session_id for info in infos if info.cwd == forget_args["cwd"]}
+    else:
+        session_ids = set(forget_args["session_ids"])
+    return lambda turn: turn.session_id in session_ids
+
+
+def _apply_forget(cache: ParseCache, store: HistoryStore, flush_queue: FlushQueue, forget_args: dict) -> None:
+    """Forget from the queue, the store, the engine and, for everything, the read marks.
+
+    The writer is stopped first, at the end of the batch it is on (seconds, during a backfill),
+    and only then are ticks held off, for the deletion alone: pages and the other periods'
+    snapshots go on while this waits. With both stopped, no forgotten turn can be on its way to
+    the store and land there afterwards.
+    """
+    with flush_queue.writes_paused(), cache.tick_lock:
+        doomed = _forgets_turn(cache.usage, forget_args)  # asks the index, which the forget empties
         store.forget(**forget_args)
+        flush_queue.discard(doomed)
         if cache.usage is not None:
             _forget_from_engine(cache.usage, forget_args)
         if forget_args.get("all"):
@@ -77,6 +106,23 @@ def _apply_forget(cache: ParseCache, store: HistoryStore, forget_args: dict) -> 
             cache._last_mtime_ns_by_path = {}
             cache._marks_dirty = False
             clear_marks()
+
+
+def _put_back(request: ForgetRequest, reason: str) -> None:
+    """Leave a forget that was not applied for the next --persist start, unless a newer one is waiting there."""
+    from tokenol.persistence.forget_handoff import request_path, submit_forget_request
+
+    if request_path().exists():
+        log.warning(
+            "forget %s %s was not applied (%s) and another request is waiting: submit it again",
+            request.kind, request.value or "", reason,
+        )
+        return
+    submit_forget_request(request)
+    log.warning(
+        "forget %s %s was not applied (%s); the next --persist start applies it",
+        request.kind, request.value or "", reason,
+    )
 
 
 class _Subscriber:
@@ -222,6 +268,8 @@ class SnapshotBroadcaster:
         # tick. Without it a forget left deleted turns being served from the
         # warm cache until it happened to be rebuilt.
         self._on_forget = on_forget
+        # The forget being applied, and its request: shutdown must not close the store under it.
+        self._forgetting: tuple[asyncio.Future[None], ForgetRequest] | None = None
         self._groups: dict[str, _Group] = {}
         self._lock = asyncio.Lock()
 
@@ -258,6 +306,10 @@ class SnapshotBroadcaster:
         # leaving the user with a silently discarded delete.
         if self._history_store is None or self._flush_queue is None:
             return
+        if self._forgetting is not None:
+            if not self._forgetting[0].done():
+                return  # one at a time: the next request stays on disk until this one is through
+            await self._finish_forget()  # its tab was closed before the outcome was seen
         req = take_forget_request()
         if req is None:
             return
@@ -277,18 +329,24 @@ class SnapshotBroadcaster:
                 cutoff = datetime.fromisoformat(req.value)
                 if cutoff.tzinfo is None:
                     cutoff = cutoff.replace(tzinfo=timezone.utc)
-                forget_args = {"older_than": cutoff}
+                # The store compares wall-clock UTC and drops the offset, so convert it here.
+                forget_args = {"older_than": cutoff.astimezone(timezone.utc)}
             elif req.kind == "all":
                 forget_args = {"all": True}
             else:
                 forget_args = {}
 
             if forget_args:
-                await loop.run_in_executor(None, _apply_forget, cache, store, forget_args)
+                applying = loop.run_in_executor(None, _apply_forget, cache, store, self._flush_queue, forget_args)
+                self._forgetting = applying, req
+                # Cancelling this task would not stop the thread: _finish_forget then sees to it.
+                await asyncio.shield(applying)
+                self._forgetting = None
 
             if self._on_forget is not None:
                 self._on_forget()
         except Exception:
+            self._forgetting = None
             log.exception("processing forget request failed")
 
     async def subscribe(self, period: str) -> AsyncGenerator[str, None]:
@@ -337,6 +395,17 @@ class SnapshotBroadcaster:
         for t in tasks:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await t
+        await self._finish_forget()
+
+    async def _finish_forget(self) -> None:
+        """Let a forget under way complete before the store closes; put its request back if it did not."""
+        if self._forgetting is None:
+            return
+        applying, request = self._forgetting
+        self._forgetting = None
+        _, late = await asyncio.wait({applying}, timeout=FORGET_STOP_TIMEOUT_S)
+        if late or applying.exception() is not None:
+            _put_back(request, "still waiting at the stop" if late else repr(applying.exception()))
 
     def group_count(self) -> int:
         """Number of active producer groups (testing aid)."""
