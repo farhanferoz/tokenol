@@ -4,7 +4,7 @@ All notable changes to tokenol are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.9.1 — 2026-12-21
 
 ### Fixed
 
@@ -18,7 +18,7 @@ All notable changes to tokenol are documented here. The format follows
   it waits for the writer, and one interrupted by a stop is applied at the next `--persist` start.
 - **`tokenol serve` gives memory back after heavy pages.** On a laptop with `--persist` and 1.01
   million turns, opening every "All" page twice left 1,784 MB resident and a peak of 1,808 MB; now
-  608 MB and 1,109 MB, with the pages as fast as before.
+  608 MB and 1,109 MB. The 28 page loads took 11.8 s in all, against 10.1 s.
 - **Start-up needs far less memory with DuckDB 2.** The same history peaked at 3,595 MB while
   loading, now 1,299 MB.
 - **An impossible number in the preferences no longer breaks them.** NaN, a number too large to
